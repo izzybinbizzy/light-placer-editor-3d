@@ -12,7 +12,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 FONTS = os.path.join(HERE, "lightview", "fonts")
 args = [
-    sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed",
+    sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed", "--strip",
     "--name", "Light Placer Editor 3D",
     "--distpath", os.path.join(HERE, "dist"),
     "--workpath", os.path.join(HERE, "build"),
