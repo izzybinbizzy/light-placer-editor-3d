@@ -29,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from . import dds, gfx, hud, scene, vfs
+from . import dds, gfx, hud, placer, scene, vfs
 
 WORLD_RADIUS = 2048          # how far around the placement the surroundings reach (game units)
 WORLD_LIMIT = 600            # at most this many objects, nearest first
@@ -778,7 +778,32 @@ class Viewer:
                 p.add(e, hud.ERR if e.startswith("KEY ") else hud.DIM)
         p.add("brightness at 50%% reach: %.0f%%" % (100 * L.intensity_at(L.radius * 0.5) /
                                                    max(L.intensity_at(0.0), 1e-9)), hud.DIM)
+        self._curve(p, L)
         return p
+
+    @staticmethod
+    def _curve(p, L):
+        """The light's falloff over its reach: inverse square (CS) or the game's own curve, each
+        shown against the other, both scaled to 1 at a tenth of the reach."""
+        r = max(float(L.radius), 1.0)
+        ds = np.linspace(0.1 * r, r, 96)
+        own = np.array([L.intensity_at(d) for d in ds])
+        own = own / max(own[0], 1e-9)
+        vanilla = 1.0 - (ds / r) ** 2
+        vanilla = vanilla / max(vanilla[0], 1e-9)
+        isl_col, van_col = (255, 196, 92, 255), (120, 170, 255, 255)
+        if L.isl:
+            p.add("falloff: inverse square (orange) - the game's own curve for the same reach (blue)", hud.DIM)
+            p.graph([(vanilla, van_col), (own, isl_col)])
+        else:
+            sb = placer.SCALED_UNITS_SQ * 0.5
+            fz = 1.0 / (r * min(max(placer.FADE_ZONE_BASE / r, 0.0), 1.0))
+            t = np.clip((r - ds) * fz, 0.0, 1.0)
+            isl = placer.SCALED_UNITS_SQ / (ds * ds + sb) * (t * t * (3 - 2 * t))
+            isl = isl / max(isl[0], 1e-9)
+            p.add("falloff: the game's own curve (blue) - inverse square at the same reach (orange)", hud.DIM)
+            p.graph([(isl, isl_col), (own, van_col)])
+        p.add("x: %.0f to %.0f units   y: brightness, 1 at %.0f units" % (0.1 * r, r, 0.1 * r), hud.DIM)
 
     # ------------------------------------------------------------------ loop
 

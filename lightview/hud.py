@@ -124,6 +124,9 @@ def _gdi():
     return _GDI
 
 
+GRAPH = "\x00graph"
+
+
 class Panel:
     """Lines of (text, color, bold, swatch) laid out top-down."""
 
@@ -137,6 +140,10 @@ class Panel:
 
     def gap(self):
         self.lines.append(("", TEXT, False, None, 0))
+
+    def graph(self, curves, height=120):
+        """A small line graph: curves = [(ys 0..1 along x, rgba)], drawn the panel's width."""
+        self.lines.append((GRAPH, curves, height, None, 0))
 
 
 def _wrap(g, text, size, bold, width):
@@ -168,6 +175,31 @@ def _rounded(out, x0, y0, x1, y1, rgba, r=6):
             out[yy, x1 - cut:x1] = 0
 
 
+def _graph(out, x, y, w, h, curves):
+    """Axes and curves into the overlay (row 0 at the top); ys are 0..1, clipped."""
+    H, W = out.shape[:2]
+    if x < 0 or y < 0 or x + w > W or y + h > H or w < 8 or h < 8:
+        return
+    out[y + h - 1, x:x + w] = (150, 152, 165, 255)
+    out[y:y + h, x] = (150, 152, 165, 255)
+    for k in (1, 2, 3):                                   # quarter lines
+        yy = y + h - 1 - int(round((h - 1) * k / 4))
+        out[yy, x + 1:x + w:4] = (90, 92, 104, 255)
+    for ys, rgba in curves:
+        ys = np.clip(np.asarray(ys, float), 0.0, 1.0)
+        if len(ys) < 2:
+            continue
+        xs = np.linspace(x + 1, x + w - 1, len(ys))
+        py = y + h - 1 - ys * (h - 2)
+        for i in range(len(ys) - 1):                      # a 2-pixel line through every sample
+            n = int(max(abs(xs[i + 1] - xs[i]), abs(py[i + 1] - py[i]), 1)) + 1
+            lx = np.linspace(xs[i], xs[i + 1], n).round().astype(int)
+            ly = np.linspace(py[i], py[i + 1], n).round().astype(int)
+            for dy in (0, 1):
+                yy = np.clip(ly + dy, y, y + h - 1)
+                out[yy, np.clip(lx, x, x + w - 1)] = rgba
+
+
 def render(size, panels):
     """panels: list of (Panel, anchor 'tl'|'tr'|'bl'|'br'). -> RGBA uint8 array (h, w, 4),
     row 0 at the top (the overlay quad's texture coordinates put it there)."""
@@ -181,11 +213,14 @@ def render(size, panels):
         lh = panel.size + 5
         rows = []
         for text, color, bold, swatch, indent in panel.lines:
+            if text == GRAPH:
+                rows.append((GRAPH, color, bold, None, 0))
+                continue
             avail = panel.width - 20 - indent - (18 if swatch else 0)
             parts = _wrap(g, text, panel.size, bold, avail) if text else [""]
             for k, part in enumerate(parts):
                 rows.append((part, color, bold, swatch if k == 0 else None, indent + (12 if k else 0)))
-        ph = 12 + len(rows) * lh
+        ph = 12 + sum((r[2] + 6) if r[0] == GRAPH else lh for r in rows)
         pw = panel.width
         x = 10 if anchor in ("tl", "bl") else w - pw - 10
         y = 10 if anchor in ("tl", "tr") else h - ph - 10
@@ -194,6 +229,13 @@ def render(size, panels):
         _rounded(out, x, y, x + pw, y + ph, PANEL)
         cy = y + 7
         for part, color, bold, swatch, indent in rows:
+            if part == GRAPH:
+                gh = bold
+                if cy + gh > y + ph:
+                    break
+                _graph(out, x + 10, cy + 3, pw - 20, gh, color)
+                cy += gh + 6
+                continue
             if cy + lh > y + ph:
                 break
             cx = x + 10 + indent
