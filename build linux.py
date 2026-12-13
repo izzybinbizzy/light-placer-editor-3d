@@ -38,7 +38,7 @@ EXCLUDE = [
     "ssl", "_ssl", "_hashlib", "http", "email", "xmlrpc",
     "unittest", "doctest", "pdb", "pydoc", "pydoc_data", "asyncio", "multiprocessing", "sqlite3",
     "unicodedata", "_zstd", "compression.zstd", "lzma", "_lzma", "bz2", "_bz2",
-    "decimal", "_decimal", "_pydecimal", "xml", "pyexpat", "_elementtree",
+    "xml", "pyexpat", "_elementtree",
     "numpy._core._multiarray_tests",
     "PIL.PdfParser", "PIL.ImageShow", "PIL.ImageDraw2",
     "lightview.win32window",
