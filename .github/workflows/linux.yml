@@ -1,0 +1,35 @@
+name: Linux build
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tk-dev python3-tk xvfb libgl1-mesa-dri libegl1 libglx-mesa0 fonts-dejavu-core libxcursor1 libxinerama1 libxrandr2 libxi6 libxkbcommon0
+      - name: Python packages
+        run: pip install moderngl numpy Pillow lz4 customtkinter glfw pyinstaller
+      - name: Fonts
+        run: |
+          mkdir -p lightview/fonts
+          cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf lightview/fonts/
+      - name: Build
+        run: python "build linux.py"
+      - name: Size
+        run: ls -l dist
+      - name: Smoke test
+        run: xvfb-run -a -s "-screen 0 1600x1000x24" python "tests/linux smoke.py" "dist/Light Placer Editor 3D" pictures
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: light-placer-editor-3d-linux
+          path: |
+            dist/Light Placer Editor 3D
+            pictures/

@@ -1,0 +1,225 @@
+"""
+The viewer's text overlay: one RGBA image, made again only when its text changes.
+Text is drawn by Windows itself (GDI, Segoe UI, anti-aliased) into an off-screen
+bitmap and used as coverage; panels and colour swatches are filled with numpy. This
+keeps Pillow's FreeType library (about 1 MB) out of the packed program.
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+
+import numpy as np
+
+TEXT = (232, 223, 200, 255)
+DIM = (150, 144, 132, 255)
+ACCENT = (93, 179, 240, 255)
+WARN = (211, 139, 63, 255)
+ERR = (220, 90, 70, 255)
+OK = (106, 170, 100, 255)
+PANEL = (12, 12, 18, 200)
+
+if os.name == "nt":
+    from ctypes import wintypes
+
+    _gdi32 = ctypes.windll.gdi32
+    _gdi32.CreateFontW.restype = wintypes.HFONT
+    _gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    _gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+    _gdi32.CreateDIBSection.argtypes = [wintypes.HDC, ctypes.c_void_p, wintypes.UINT,
+                                        ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD]
+    _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    _gdi32.GdiFlush.restype = wintypes.BOOL
+    _gdi32.GdiFlush.argtypes = []
+    _gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    _gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    _gdi32.TextOutW.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.LPCWSTR, ctypes.c_int]
+    _gdi32.GetTextExtentPoint32W.argtypes = [wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int,
+                                             ctypes.POINTER(wintypes.SIZE)]
+    _gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    _gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+    _gdi32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
+
+    ANTIALIASED_QUALITY = 4
+    TRANSPARENT = 1
+
+
+    class _BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [("biSize", wintypes.DWORD), ("biWidth", ctypes.c_long), ("biHeight", ctypes.c_long),
+                    ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD),
+                    ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD),
+                    ("biXPelsPerMeter", ctypes.c_long), ("biYPelsPerMeter", ctypes.c_long),
+                    ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+
+    class _Gdi:
+        """One memory DC, its fonts and a 32-bit top-down bitmap the size of the window."""
+
+        def __init__(self):
+            self.dc = _gdi32.CreateCompatibleDC(None)
+            _gdi32.SetBkMode(self.dc, TRANSPARENT)
+            _gdi32.SetTextColor(self.dc, 0x00FFFFFF)
+            self.fonts = {}
+            self.current = None
+            self.bmp = None
+            self.size = (0, 0)
+            self.pixels = None
+
+        def font(self, size, bold):
+            key = (size, bold)
+            f = self.fonts.get(key)
+            if f is None:
+                f = _gdi32.CreateFontW(-size, 0, 0, 0, 700 if bold else 400, 0, 0, 0, 1, 0, 0,
+                                       ANTIALIASED_QUALITY, 0, "Segoe UI")
+                self.fonts[key] = f
+            if self.current != key:
+                _gdi32.SelectObject(self.dc, f)
+                self.current = key
+
+        def width(self, text, size, bold):
+            if not text:
+                return 0
+            self.font(size, bold)
+            sz = wintypes.SIZE()
+            _gdi32.GetTextExtentPoint32W(self.dc, text, len(text), ctypes.byref(sz))
+            return sz.cx
+
+        def surface(self, w, h):
+            if (w, h) != self.size:
+                bi = _BITMAPINFOHEADER()
+                bi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+                bi.biWidth, bi.biHeight, bi.biPlanes, bi.biBitCount = w, -h, 1, 32
+                bits = ctypes.c_void_p()
+                bmp = _gdi32.CreateDIBSection(self.dc, ctypes.byref(bi), 0, ctypes.byref(bits), None, 0)
+                if not bmp:
+                    raise OSError("could not make the overlay bitmap")
+                _gdi32.SelectObject(self.dc, bmp)
+                if self.bmp:
+                    _gdi32.DeleteObject(self.bmp)
+                self.bmp = bmp
+                self.size = (w, h)
+                buf = (ctypes.c_uint8 * (w * h * 4)).from_address(bits.value)
+                self.pixels = np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 4)
+            return self.pixels
+
+        def text(self, x, y, text, size, bold):
+            self.font(size, bold)
+            _gdi32.TextOutW(self.dc, int(x), int(y), text, len(text))
+
+        def flush(self):
+            _gdi32.GdiFlush()
+
+
+_GDI = None
+
+
+def _gdi():
+    global _GDI
+    if _GDI is None:
+        if os.name == "nt":
+            _GDI = _Gdi()
+        else:
+            from .textft import Text
+            _GDI = Text()
+    return _GDI
+
+
+class Panel:
+    """Lines of (text, color, bold, swatch) laid out top-down."""
+
+    def __init__(self, width, size=14):
+        self.width = width
+        self.size = size
+        self.lines = []
+
+    def add(self, text, color=TEXT, bold=False, swatch=None, indent=0):
+        self.lines.append((str(text), color, bold, swatch, indent))
+
+    def gap(self):
+        self.lines.append(("", TEXT, False, None, 0))
+
+
+def _wrap(g, text, size, bold, width):
+    words = text.split(" ")
+    out, cur = [], ""
+    for w in words:
+        t = (cur + " " + w).strip()
+        if g.width(t, size, bold) <= width or not cur:
+            cur = t
+        else:
+            out.append(cur)
+            cur = w
+    out.append(cur)
+    return out
+
+
+def _rounded(out, x0, y0, x1, y1, rgba, r=6):
+    h, w = out.shape[:2]
+    x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, w), min(y1, h)
+    if x1 <= x0 or y1 <= y0:
+        return
+    out[y0:y1, x0:x1] = rgba
+    for dy in range(min(r, y1 - y0)):            # cut the four corners round
+        cut = r - int(round((r * r - (r - dy - 0.5) ** 2) ** 0.5))
+        if cut <= 0:
+            continue
+        for yy in (y0 + dy, y1 - 1 - dy):
+            out[yy, x0:x0 + cut] = 0
+            out[yy, x1 - cut:x1] = 0
+
+
+def render(size, panels):
+    """panels: list of (Panel, anchor 'tl'|'tr'|'bl'|'br'). -> RGBA uint8 array (h, w, 4),
+    row 0 at the top (the overlay quad's texture coordinates put it there)."""
+    w, h = max(size[0], 1), max(size[1], 1)
+    g = _gdi()
+    out = np.zeros((h, w, 4), np.uint8)
+    texts = {}                                    # color -> [(x, y, text, size, bold)]
+    for panel, anchor in panels:
+        if not panel.lines:
+            continue
+        lh = panel.size + 5
+        rows = []
+        for text, color, bold, swatch, indent in panel.lines:
+            avail = panel.width - 20 - indent - (18 if swatch else 0)
+            parts = _wrap(g, text, panel.size, bold, avail) if text else [""]
+            for k, part in enumerate(parts):
+                rows.append((part, color, bold, swatch if k == 0 else None, indent + (12 if k else 0)))
+        ph = 12 + len(rows) * lh
+        pw = panel.width
+        x = 10 if anchor in ("tl", "bl") else w - pw - 10
+        y = 10 if anchor in ("tl", "tr") else h - ph - 10
+        y = max(y, 10)
+        ph = min(ph, h - 20)
+        _rounded(out, x, y, x + pw, y + ph, PANEL)
+        cy = y + 7
+        for part, color, bold, swatch, indent in rows:
+            if cy + lh > y + ph:
+                break
+            cx = x + 10 + indent
+            if swatch is not None:
+                sx, sy = cx, cy + 3
+                if 0 <= sy and sy + 13 <= h and 0 <= sx and sx + 13 <= w:
+                    out[sy:sy + 13, sx:sx + 13] = (0, 0, 0, 255)
+                    out[sy + 1:sy + 12, sx + 1:sx + 12] = tuple(int(c) for c in swatch) + (255,)
+                cx += 18
+            if part:
+                texts.setdefault(tuple(color), []).append((cx, cy, part, panel.size, bold))
+            cy += lh
+    if texts:
+        px = g.surface(w, h)
+        for color, items in texts.items():
+            px[:] = 0
+            for cx, cy, part, sz, bold in items:
+                g.text(cx, cy, part, sz, bold)
+            g.flush()
+            cov = px[:, :, :3].max(axis=2)
+            ys, xs = np.nonzero(cov)
+            if not len(ys):
+                continue
+            a = cov[ys, xs].astype(np.float32)[:, None] / 255.0
+            dst = out[ys, xs].astype(np.float32)
+            rgb = dst[:, :3] * (1.0 - a) + np.array(color[:3], np.float32) * a
+            alpha = np.maximum(dst[:, 3:4], a * 255.0)
+            out[ys, xs] = np.concatenate([rgb, alpha], axis=1).clip(0, 255).astype(np.uint8)
+    return out

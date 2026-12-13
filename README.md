@@ -1,0 +1,44 @@
+# Light Placer Editor 3D
+
+Laminin's Light Placer Editor (`LightEditor original.py`, as he sent it 2026-12-12) with a
+3D viewer built in. The editor itself is unchanged apart from the additions listed below.
+
+## Run it
+
+- The program: `dist\Light Placer Editor 3D.exe` (one file; built by `build exe.py`).
+- From source: `venv\Scripts\pythonw.exe LightEditor.py`.
+- The viewer on its own (picture tests): `venv\Scripts\python.exe viewer.py --json <file> --entry N [--shot out.png]`.
+
+## What was added to the editor (LightEditor.py)
+
+- a **3D VIEWER** section: where the game data comes from (Auto = the MO2 instance or Data
+  folder the loaded files live in; or a ModOrganizer.ini + profile; or a Data folder) and
+  **Open 3D Viewer**, which shows the selected search result, else the first result, else
+  the first entry of the loaded files (and the first entry of every newly loaded file);
+  in the viewer Up / Down steps through the file's entries;
+- the viewer's progress and results in the editor's title bar and log (its errors too);
+- **View in 3D** (and F3) in the search results: shows the selected row's entry;
+- every edit is passed to the viewer as it is made (before Save), and a light clicked in
+  3D selects its row in the results;
+- `--lightview` starts the same program as the viewer (one exe carries both).
+
+## The viewer (lightview\)
+
+| file | what it does |
+|---|---|
+| `nif.py` | SSE / LE NIF reader (BSTriShape family, NiTriShape / NiTriStrips, SSE skinning through NiSkinPartition, shader / alpha properties, switch nodes); unknown blocks skipped by size |
+| `bsa.py` | BSA 104 / 105 reader (zlib / LZ4) |
+| `vfs.py` | the data as the game sees it: MO2 priority (overwrite, modlist.txt, game Data), loose over archives, INI + plugin archives in load order; directory listings and archive directories cached (archive directories on disk too) |
+| `esp.py` | plugin reader: LIGH records (DATA = CommonLibSSE OBJ_LIGH, FNAM fade) and every form's model (ARMO through its armatures, RFCT through its art object); merged by load order; cached on disk per plugin |
+| `placer.py` | Light Placer 5.2's placement rules (LightData.cpp GetOrCreateNode, Manager.cpp, RE.cpp GetPointAttachNode / IsUnderInactiveSwitchNode, ConfigData.h filters) and Community Shaders' inverse-square brightness / reach (RadiusMath.h) |
+| `scene.py` | the loaded files as Light Placer's model / form tables, PBR NIF Patcher texture swaps, one view at a time |
+| `gfx.py` | moderngl (OpenGL 3.3) renderer: per-pixel lights with their real falloff, normal / glow maps, alpha test / blend, effect shaders, omni shadow maps for Shadow lights (redrawn only when they change), markers, reach rings, reach map |
+| `hud.py`, `app.py` | the window, camera, input, text overlay, the pipe to the editor |
+| `link.py` | the editor's side of the pipe |
+
+Caches: `%LOCALAPPDATA%\LightPlacerViewer\` (plugin index, archive index, `viewer log.txt`).
+
+Not simulated (named on screen where they apply): conditions, keyframe controllers, external
+emittance, whiteList / blackList per placed object (a whiteList whose plugins are all missing
+is shown as dropped), particles, billboard turning, True PBR shading (PBR textures are shown),
+hemi / spot shadow shapes (drawn as omni).

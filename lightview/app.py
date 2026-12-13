@@ -1,0 +1,1020 @@
+"""
+The 3D viewer window: glfw + moderngl, one process beside the editor.
+
+The editor talks to it with JSON lines on stdin:
+  {"cmd": "dataset", "files": {path: [...]}}           every loaded Light Placer file
+  {"cmd": "file", "path": p, "data": [...] | null}     one file changed (an edit)
+  {"cmd": "show", "path": p, "entry": i, "light": j}   show that entry (j may be null)
+  {"cmd": "source", "mo2_ini": ..., "mo2_profile": ..., "data_dir": ...}
+  {"cmd": "raise"} / {"cmd": "quit"}
+and it answers with JSON lines on stdout:
+  {"event": "ready"}, {"event": "status", "text": ...},
+  {"event": "picked", "path": p, "entry": i, "light": j}  (a light clicked in 3D)
+
+Heavy work (reading the load order, meshes, placing lights, decoding textures)
+runs on worker threads; the window thread only uploads finished data and draws,
+and only when something changed.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import queue
+import sys
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+
+from . import dds, gfx, hud, scene, vfs
+
+KEYS_HELP = [
+    "Left drag: orbit    Right / middle drag: pan    Wheel: zoom    Click a light: select it",
+    "F frame model   L frame light   Tab next light   S solo light   A all groups for this object",
+    "R radius rings   M markers   N node points   G grid   H fill light   P shadows   T textures",
+    "1 lit   2 unlit   3 normals   4 grey clay   5 reach map   W wireframe   B two-sided   +/- exposure   [ / ] ambient",
+    "Up / Down: previous / next entry of the file   PgUp / PgDn: next model / form of this entry   F5 reload   F1 hide help",
+]
+
+
+_OUT = None          # the pipe to the editor (fd 1 opened directly: a windowed build has no sys.stdout)
+
+
+def _emit(obj):
+    out = _OUT
+    if out is None:
+        out = sys.stdout
+        if out is None:
+            return
+        try:
+            out.write(json.dumps(obj) + "\n")
+            out.flush()
+        except (OSError, ValueError):
+            pass
+        return
+    try:
+        out.write((json.dumps(obj) + "\n").encode("utf-8"))
+        out.flush()
+    except (OSError, ValueError):
+        pass
+
+
+class Viewer:
+    def __init__(self, width=1280, height=800, visible=True, standalone=False):
+        import moderngl
+
+        if os.name == "nt":
+            from . import win32window as glfw     # GLFW's API on plain Windows calls (no DLL)
+        else:
+            import glfw                           # Linux: the GLFW package (its own libglfw)
+        self.glfw = glfw
+        if not glfw.init():
+            raise RuntimeError("could not start GLFW (no OpenGL driver?)")
+        glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 3)
+        glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 3)
+        glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
+        glfw.window_hint(glfw.OPENGL_FORWARD_COMPAT, True)
+        glfw.window_hint(glfw.SAMPLES, 4)
+        glfw.window_hint(glfw.VISIBLE, bool(visible))
+        self.win = glfw.create_window(width, height, "Light Placer 3D Viewer", None, None)
+        if not self.win:
+            glfw.terminate()
+            raise RuntimeError("could not open an OpenGL 3.3 window")
+        glfw.make_context_current(self.win)
+        glfw.swap_interval(1)
+        self.ctx = moderngl.create_context()
+        self.ctx.enable(moderngl.DEPTH_TEST)
+        self.rend = gfx.Renderer(self.ctx)
+        self.standalone = standalone
+        self.world = scene.World()
+        self.settings = {}
+        self.cmd_q: queue.Queue = queue.Queue()
+        self.result_q: queue.Queue = queue.Queue()
+        self.tex_pool = ThreadPoolExecutor(max_workers=4)
+        self.tex_pending: set = set()
+        self.tex_failed: dict = {}
+        self.worker = threading.Thread(target=self._worker, daemon=True)
+        self.worker.start()
+        self.view = None
+        self.request = None             # (path, entry, light)
+        self.targets = []
+        self.target_index = 0
+        self.show_all = False
+        self.selected = None
+        self.dirty = True
+        self.hud_dirty = True
+        self.status = "Waiting for the editor..."
+        self.status_color = hud.DIM
+        self.opts = {"mode": 0, "textures": True, "shadows": True, "markers": True, "rings": 1,
+                     "nodes": False, "grid": True, "headlight": False, "solo": False,
+                     "exposure": 1.0, "ambient_level": 1, "wireframe": False, "two_sided": False,
+                     "help": True}
+        self.ambients = [(0.0, 0.0, 0.0), (0.035, 0.035, 0.045), (0.09, 0.09, 0.1), (0.22, 0.22, 0.24)]
+        # camera
+        self.target = np.zeros(3)
+        self.yaw = math.radians(-60)
+        self.pitch = math.radians(22)
+        self.dist = 200.0
+        self.model_radius = 64.0
+        self.drag = None
+        self.mouse = (0.0, 0.0)
+        self.press_pos = None
+        self.hover_node = ""
+        self.node_points = []
+        glfw.set_cursor_pos_callback(self.win, self._on_move)
+        glfw.set_mouse_button_callback(self.win, self._on_button)
+        glfw.set_scroll_callback(self.win, self._on_scroll)
+        glfw.set_key_callback(self.win, self._on_key)
+        glfw.set_framebuffer_size_callback(self.win, lambda *_: self._mark(True))
+        glfw.set_window_refresh_callback(self.win, lambda *_: self._mark(False))
+        self.running = True
+
+    # ------------------------------------------------------------------ threads
+
+    def _mark(self, hud_too=True):
+        self.dirty = True
+        if hud_too:
+            self.hud_dirty = True
+
+    def _wake(self):
+        try:
+            self.glfw.post_empty_event()
+        except Exception:
+            pass
+
+    def submit(self, kind, *args):
+        self.cmd_q.put((kind, args))
+
+    def _worker(self):
+        while True:
+            kind, args = self.cmd_q.get()
+            try:
+                if kind == "source":
+                    self._do_source(*args)
+                elif kind == "build":
+                    self._do_build(*args)
+            except Exception as e:      # never let a bad mesh or file stop the viewer
+                self.result_q.put(("status", "Error: %s" % e, "err"))
+                self.result_q.put(("log", traceback.format_exc()))
+            self._wake()
+
+    def _progress(self, text):
+        self.result_q.put(("status", text, "dim"))
+        self._wake()
+
+    def _do_source(self, settings, json_path, gen):
+        try:
+            src = vfs.auto_source(json_path, settings)
+        except (OSError, ValueError) as e:
+            src = None
+            self.result_q.put(("status", "Could not read the game data setup: %s" % e, "err"))
+        if src is None:
+            self.result_q.put(("status", "No game data found: open the viewer from a file inside an MO2 "
+                                         "mods folder or a Data folder, or pick one in the editor's 3D settings.",
+                               "err"))
+            self.result_q.put(("source_failed", gen))
+            return
+        self._progress("Data: %s - %d plugins, %d mod folders" % (src.label, len(src.plugins), len(src.loose_roots)))
+        self.world.set_source(src, progress=self._progress)
+        threading.Thread(target=src.preload_archives, daemon=True).start()
+        r = self.world.records
+        msg = "Load order read: %d records from %d plugins" % (len(r.records), len(src.plugins))
+        if r.missing:
+            msg += " (%d plugins not found)" % len(r.missing)
+        self.result_q.put(("status", msg, "ok"))
+        self.result_q.put(("source_ready", gen))
+
+    def _do_build(self, target, only, keep_camera):
+        if self.world.records is None:
+            return
+        t0 = time.time()
+        v = self.world.build_view(target, only=only)
+        v.build_ms = (time.time() - t0) * 1000
+        self.result_q.put(("view", v, keep_camera))
+
+    # ------------------------------------------------------------------ requests
+
+    def ensure_source(self, json_path=None):
+        if getattr(self, "_source_state", None) in ("loading", "ready"):
+            return
+        self._source_state = "loading"
+        self._source_gen = getattr(self, "_source_gen", 0) + 1     # a newer setup outdates older loads
+        self.submit("source", dict(self.settings), json_path, self._source_gen)
+
+    def show(self, path, entry, light, keep_camera=False, target_index=None):
+        self.request = (path, entry, light)
+        self.targets = self.world.dataset.targets_of(path, entry)
+        if target_index is not None:
+            self.target_index = target_index
+        elif not keep_camera:
+            self.target_index = 0
+        self.target_index = min(self.target_index, max(len(self.targets) - 1, 0))
+        if not self.targets:
+            self.status = "This entry has no models or formIDs to show."
+            self.status_color = hud.WARN
+            self._mark()
+            return
+        self.ensure_source(path)
+        if getattr(self, "_source_state", None) != "ready":
+            self._pending_show = (path, entry, light, keep_camera, self.target_index)
+            return
+        t = self.targets[self.target_index]
+        t = scene.Target(t.kind, t.text, model=t.model)
+        only = None if self.show_all else [(path, entry, None)]
+        self.status = "Loading %s ..." % t.text
+        self.status_color = hud.DIM
+        self._mark()
+        self.submit("build", t, only, keep_camera)
+
+    def refresh(self):
+        if self.request:
+            self.show(*self.request, keep_camera=True, target_index=self.target_index)
+
+    # ------------------------------------------------------------------ results
+
+    def _drain(self):
+        changed = False
+        while True:
+            try:
+                item = self.result_q.get_nowait()
+            except queue.Empty:
+                break
+            changed = True
+            kind = item[0]
+            if kind == "status":
+                self.status = item[1]
+                self.status_color = {"err": hud.ERR, "ok": hud.OK, "warn": hud.WARN}.get(item[2], hud.DIM)
+                _emit({"event": "status", "text": item[1]})
+            elif kind == "log":
+                if sys.stderr is not None:
+                    try:
+                        sys.stderr.write(item[1])
+                        sys.stderr.flush()
+                    except (OSError, ValueError):
+                        pass
+            elif kind == "source_ready":
+                if item[1] != getattr(self, "_source_gen", 0):
+                    continue                     # an older setup finished after a newer was asked for
+                self._source_state = "ready"
+                ps = getattr(self, "_pending_show", None)
+                self._pending_show = None
+                if ps:
+                    self.show(*ps)
+            elif kind == "source_failed":
+                if item[1] == getattr(self, "_source_gen", 0):
+                    self._source_state = "failed"
+            elif kind == "view":
+                self._apply_view(item[1], item[2])
+            elif kind == "texture":
+                key, rgba = item[1], item[2]
+                self.tex_pending.discard(key)
+                if rgba is not None:
+                    self.rend.upload_texture(key, rgba)
+        if changed:
+            self._mark()
+
+    def _texture_request(self, path):
+        p = path.replace("/", "\\").strip().lstrip("\\")
+        if not p.lower().startswith("textures\\"):
+            p = "textures\\" + p
+        key = path.lower()
+        if key in self.rend.textures or key in self.tex_pending or key in self.tex_failed:
+            return
+        self.tex_pending.add(key)
+        src = self.world.source
+
+        def job():
+            rgba = None
+            try:
+                data, _o = src.read(p)
+                if data is None:
+                    self.tex_failed[key] = "not found"
+                else:
+                    rgba, _info = dds.load_dds(data, 1024)
+            except Exception as e:
+                self.tex_failed[key] = str(e)
+            self.result_q.put(("texture", key, rgba))
+            self._wake()
+
+        self.tex_pool.submit(job)
+
+    def _apply_view(self, v, keep_camera):
+        self.view = v
+        self.rend.build_scene(v.nif, self._texture_request, self.world.texture_plan)
+        if len(self.rend.textures) > 160:            # keep video memory in check over a long session
+            self.rend.drop_textures({p.lower() for m in self.rend.meshes for p in m.textures.values()})
+        center, radius, lo, hi = self.rend.bounds(solid_only=True)
+        self.model_radius = radius
+        # the light asked for; else the one selected before (same view); else the entry's first
+        sel = None
+        if self.request:
+            path, ei, li = self.request
+            if li is not None:
+                sel = next((i for i, L in enumerate(v.lights) if L.group == (path, ei, li)), None)
+            if sel is None and keep_camera and self.selected is not None and self.selected < len(v.lights):
+                sel = self.selected
+            if sel is None:
+                sel = next((i for i, L in enumerate(v.lights) if L.group[:2] == (path, ei)), None)
+        self.selected = sel
+        if not keep_camera:
+            self.frame_model(face_light=True)
+        self.node_points = []
+        if v.nif is not None and v.nif.root is not None:
+            for o in v.nif.root.walk():
+                if o.is_node and o.parent is not None and o.name:
+                    self.node_points.append((o.name, o.world().trans.copy()))
+        self.update_lights()
+        tgt = v.target
+        n_drop = sum(1 for r in v.reports if r.status != "placed")
+        msg = "%s: %d light%s placed" % (tgt.text, len(v.lights), "" if len(v.lights) == 1 else "s")
+        if n_drop:
+            msg += ", %d group%s not placed" % (n_drop, "" if n_drop == 1 else "s")
+        self.status = msg + "   (%.0f ms)" % getattr(v, "build_ms", 0)
+        _emit({"event": "status", "text": msg, "view": True,
+               "problems": list(v.problems) + [r.reason for r in v.reports if r.status != "placed"]})
+        self.status_color = hud.ERR if (v.problems and v.nif is None) else (hud.WARN if n_drop or v.problems else hud.OK)
+        self.glfw.set_window_title(self.win, "Light Placer 3D Viewer - %s" % tgt.text)
+
+    def update_lights(self):
+        v = self.view
+        lights = v.lights if v else []
+        mask = []
+        for i, L in enumerate(lights):
+            if self.opts["solo"] and self.selected is not None:
+                mask.append(1.0 if i == self.selected else 0.0)
+            else:
+                mask.append(1.0)
+        self.rend.set_lights(lights, mask, shadows_on=self.opts["shadows"])
+        self._rebuild_overlays()
+        self._mark()
+
+    def _rebuild_overlays(self):
+        v = self.view
+        lights = v.lights if v else []
+        r = max(self.model_radius, 16.0)
+        ms = float(np.clip(r * 0.016, 0.6, 10.0))
+        inst = []
+        rings = []
+        xray = []
+        for i, L in enumerate(lights[:gfx.MAX_LIGHTS]):
+            c = np.abs(np.array(L.color, float))
+            c = c / max(c.max(), 1e-6) if c.max() > 0 else np.array([0.6, 0.6, 0.6])
+            sel = (i == self.selected)
+            col = (0.45, 0.45, 0.45) if L.hidden_reason else tuple(c)
+            inst.append([*L.position, ms * (1.7 if sel else 1.0), *col, 1.0])
+            if self.opts["rings"] == 2 or (self.opts["rings"] == 1 and sel) or (self.opts["rings"] == 1 and self.selected is None):
+                rings.append(gfx.circle_lines(L.position, L.radius, (*col, 0.85 if sel else 0.35)))
+            if sel:
+                # the light node's axes (its rotation) and a ring at the marker
+                rot = np.asarray(L.rotation)
+                for k, axc in enumerate(((1, 0.25, 0.25, 1), (0.25, 1, 0.25, 1), (0.35, 0.55, 1, 1))):
+                    a = L.position
+                    b = L.position + rot[:, k] * ms * 4.0
+                    xray += [[*a, *axc], [*b, *axc]]
+                xray.append(gfx.circle_lines(L.position, ms * 2.6, (1, 1, 1, 0.95), 32))
+        self.rend.set_markers(np.array(inst, "f4") if inst else None)
+        parts = [np.asarray(x, "f4").reshape(-1, 7) for x in rings + xray if len(x)]
+        self.rend.set_lines("xray", np.vstack(parts) if parts else None)
+        scene_lines = []
+        if self.opts["grid"]:
+            scene_lines.append(self._grid())
+        # origin axes (the reference's position)
+        ax = ms * 6
+        for d, col in (((ax, 0, 0), (0.9, 0.3, 0.3, 0.9)), ((0, ax, 0), (0.3, 0.9, 0.3, 0.9)),
+                       ((0, 0, ax), (0.35, 0.55, 1.0, 0.9))):
+            scene_lines.append(np.array([[0, 0, 0, *col], [*d, *col]], "f4"))
+        self.rend.set_lines("scene", np.vstack(scene_lines) if scene_lines else None)
+        if self.opts["nodes"] and self.node_points:
+            pts = np.array([[*p, 1.0, 0.85, 0.2, 0.95] for _n, p in self.node_points], "f4")
+            self.rend.set_lines("points", pts)
+        else:
+            self.rend.set_lines("points", None)
+
+    def _grid(self):
+        r = max(self.model_radius, 16.0)
+        step = 10 ** math.floor(math.log10(r / 4)) if r > 4 else 1.0
+        if r / step > 40:
+            step *= 5
+        n = int(math.ceil(r * 1.6 / step))
+        ext = n * step
+        out = []
+        for k in range(-n, n + 1):
+            a = 0.28 if k % 5 == 0 else 0.12
+            col = (0.6, 0.62, 0.7, a)
+            out += [[k * step, -ext, 0, *col], [k * step, ext, 0, *col],
+                    [-ext, k * step, 0, *col], [ext, k * step, 0, *col]]
+        self.grid_step = step
+        return np.array(out, "f4")
+
+    # ------------------------------------------------------------------ camera
+
+    def eye(self):
+        cp = math.cos(self.pitch)
+        return self.target + self.dist * np.array([cp * math.cos(self.yaw), cp * math.sin(self.yaw),
+                                                   math.sin(self.pitch)])
+
+    def matrices(self, size):
+        w, h = size
+        eye = self.eye()
+        view = gfx.look_at(eye, self.target, (0, 0, 1))
+        near = max(self.dist * 0.01, 0.5)
+        far = self.dist + self.model_radius * 8 + 20000
+        proj = gfx.perspective(45.0, w / max(h, 1), near, far)
+        return view, proj, eye
+
+    def frame_model(self, face_light=False):
+        """Fit the object's solid surfaces and the lights near them in view."""
+        center, radius, lo, hi = self.rend.bounds(solid_only=True)
+        v = self.view
+        if v and v.lights:
+            pts = np.array([L.position for L in v.lights], float)
+            near = pts[np.linalg.norm(pts - center, axis=1) <= radius * 3.0]
+            if len(near):
+                lo = np.minimum(lo, near.min(0))
+                hi = np.maximum(hi, near.max(0))
+                center = (lo + hi) * 0.5
+                radius = max(radius, float(np.linalg.norm(hi - lo)) * 0.5)
+        self.target = center
+        self.dist = radius / math.tan(math.radians(22.5)) * 1.15
+        if face_light and v and self.selected is not None and self.selected < len(v.lights):
+            # look from the side the selected light is on, so it is not hidden behind the model
+            off = np.asarray(v.lights[self.selected].position, float) - center
+            if math.hypot(off[0], off[1]) > radius * 0.1:
+                self.yaw = math.atan2(off[1], off[0]) - math.radians(25)
+        self._mark()
+
+    def frame_light(self):
+        if self.view and self.selected is not None:
+            L = self.view.lights[self.selected]
+            self.target = np.array(L.position, float)
+            self.dist = max(min(L.radius * 1.2, self.model_radius * 3), 30.0)
+            self._mark()
+
+    # ------------------------------------------------------------------ input
+
+    def _on_move(self, win, x, y):
+        dx, dy = x - self.mouse[0], y - self.mouse[1]
+        self.mouse = (x, y)
+        if self.drag == "orbit":
+            self.yaw -= dx * 0.008
+            self.pitch = float(np.clip(self.pitch + dy * 0.008, -1.55, 1.55))
+            self._mark(False)
+        elif self.drag == "pan":
+            _w, h = self.glfw.get_window_size(win)
+            scale = 2 * self.dist * math.tan(math.radians(22.5)) / max(h, 1)
+            eye = self.eye()
+            f = self.target - eye
+            f /= np.linalg.norm(f)
+            right = np.cross(f, (0, 0, 1))
+            if np.linalg.norm(right) < 1e-6:
+                right = np.array([1.0, 0, 0])
+            right /= np.linalg.norm(right)
+            up = np.cross(right, f)
+            self.target = self.target - right * dx * scale + up * dy * scale
+            self._mark(False)
+        elif self.opts["nodes"] and self.node_points:
+            name = self._pick_node(x, y)
+            if name != self.hover_node:
+                self.hover_node = name
+                self._mark()
+
+    def _on_button(self, win, button, action, mods):
+        g = self.glfw
+        if action == g.PRESS:
+            self.press_pos = self.mouse
+            if button == g.MOUSE_BUTTON_LEFT and not (mods & g.MOD_SHIFT):
+                self.drag = "orbit"
+            else:
+                self.drag = "pan"
+        elif action == g.RELEASE:
+            moved = (self.press_pos is None or abs(self.mouse[0] - self.press_pos[0]) +
+                     abs(self.mouse[1] - self.press_pos[1]) > 4)
+            if button == g.MOUSE_BUTTON_LEFT and not moved:
+                self._click(*self.mouse)
+            self.drag = None
+
+    def _on_scroll(self, win, dx, dy):
+        self.dist = float(np.clip(self.dist * (0.87 ** dy), 1.0, 500000.0))
+        self._mark(False)
+
+    def _project(self, pts):
+        w, h = self.glfw.get_window_size(self.win)
+        view, proj, _eye = self.matrices((w, h))
+        vp = proj @ view
+        p = np.c_[np.asarray(pts, float), np.ones(len(pts))] @ vp.T
+        ok = p[:, 3] > 1e-6
+        ndc = p[:, :3] / np.where(ok, p[:, 3], 1.0)[:, None]
+        sx = (ndc[:, 0] * 0.5 + 0.5) * w
+        sy = (1 - (ndc[:, 1] * 0.5 + 0.5)) * h
+        return sx, sy, ok
+
+    def _click(self, x, y):
+        v = self.view
+        if not v or not v.lights:
+            return
+        sx, sy, ok = self._project([L.position for L in v.lights])
+        d = np.hypot(sx - x, sy - y)
+        d[~ok] = 1e9
+        i = int(np.argmin(d))
+        if d[i] <= 16:
+            self.select(i, tell_editor=True)
+
+    def _pick_node(self, x, y):
+        sx, sy, ok = self._project([p for _n, p in self.node_points])
+        d = np.hypot(sx - x, sy - y)
+        d[~ok] = 1e9
+        i = int(np.argmin(d))
+        return self.node_points[i][0] if d[i] <= 9 else ""
+
+    def step_entry(self, step):
+        """Show the next / previous entry of the file on screen that has something to show."""
+        if not self.request:
+            files = sorted(self.world.dataset.files)
+            if not files:
+                return
+            path, ei = files[0], -1 if step > 0 else 0
+        else:
+            path, ei = self.request[0], self.request[1]
+        data = self.world.dataset.files.get(path) or []
+        n = len(data)
+        for k in range(1, n + 1):
+            j = (ei + step * k) % n
+            if self.world.dataset.targets_of(path, j) and isinstance(data[j], dict) and data[j].get("lights"):
+                self.show(path, j, 0)
+                _emit({"event": "picked", "path": path, "entry": j, "light": 0})
+                return
+
+    def select(self, i, tell_editor=False):
+        self.selected = i
+        if self.view is not None and i is not None and self.request:
+            g = self.view.lights[i].group
+            if g[:2] == self.request[:2]:            # same entry: it is now the light asked for
+                self.request = g
+        self.update_lights()
+        if tell_editor and self.view is not None and i is not None:
+            g = self.view.lights[i].group
+            _emit({"event": "picked", "path": g[0], "entry": g[1], "light": g[2]})
+
+    def _on_key(self, win, key, sc, action, mods):
+        if action not in (self.glfw.PRESS, self.glfw.REPEAT):
+            return
+        g = self.glfw
+        o = self.opts
+        relight = False
+        if key == g.KEY_F:
+            self.frame_model()
+        elif key == g.KEY_L:
+            self.frame_light()
+        elif key == g.KEY_TAB:
+            n = len(self.view.lights) if self.view else 0
+            if n:
+                step = -1 if mods & g.MOD_SHIFT else 1
+                self.select(((self.selected if self.selected is not None else -1) + step) % n, tell_editor=True)
+        elif key == g.KEY_ESCAPE:
+            self.select(None)
+        elif key == g.KEY_S:
+            o["solo"] = not o["solo"]
+            relight = True
+        elif key == g.KEY_A:
+            self.show_all = not self.show_all
+            self.refresh()
+        elif key == g.KEY_R:
+            o["rings"] = (o["rings"] + 1) % 3
+            self._rebuild_overlays()
+        elif key == g.KEY_M:
+            o["markers"] = not o["markers"]
+        elif key == g.KEY_N:
+            o["nodes"] = not o["nodes"]
+            self._rebuild_overlays()
+        elif key == g.KEY_G:
+            o["grid"] = not o["grid"]
+            self._rebuild_overlays()
+        elif key == g.KEY_H:
+            o["headlight"] = not o["headlight"]
+        elif key == g.KEY_P:
+            o["shadows"] = not o["shadows"]
+            relight = True
+        elif key == g.KEY_T:
+            o["textures"] = not o["textures"]
+        elif key in (g.KEY_1, g.KEY_2, g.KEY_3, g.KEY_4, g.KEY_5):
+            o["mode"] = {g.KEY_1: 0, g.KEY_2: 1, g.KEY_3: 2, g.KEY_4: 3, g.KEY_5: 4}[key]
+        elif key == g.KEY_W:
+            o["wireframe"] = not o["wireframe"]
+        elif key == g.KEY_B:
+            o["two_sided"] = not o["two_sided"]
+        elif key in (g.KEY_EQUAL, g.KEY_KP_ADD):
+            o["exposure"] = min(o["exposure"] * 1.25, 32.0)
+        elif key in (g.KEY_MINUS, g.KEY_KP_SUBTRACT):
+            o["exposure"] = max(o["exposure"] / 1.25, 1 / 32)
+        elif key == g.KEY_RIGHT_BRACKET:
+            o["ambient_level"] = min(o["ambient_level"] + 1, len(self.ambients) - 1)
+        elif key == g.KEY_LEFT_BRACKET:
+            o["ambient_level"] = max(o["ambient_level"] - 1, 0)
+        elif key in (g.KEY_UP, g.KEY_DOWN):
+            self.step_entry(1 if key == g.KEY_DOWN else -1)
+        elif key in (g.KEY_PAGE_DOWN, g.KEY_PAGE_UP):
+            if self.targets and self.request:
+                step = 1 if key == g.KEY_PAGE_DOWN else -1
+                self.target_index = (self.target_index + step) % len(self.targets)
+                self.show(*self.request, keep_camera=False, target_index=self.target_index)
+        elif key == g.KEY_F5:
+            self.world.clear_cache()
+            self.tex_failed.clear()
+            self.refresh()
+        elif key == g.KEY_F1:
+            o["help"] = not o["help"]
+        if relight:
+            self.update_lights()
+        self._mark()
+
+    # ------------------------------------------------------------------ HUD
+
+    def _hud(self, size):
+        w, h = size
+        left = hud.Panel(min(560, max(int(w * 0.42), 280)))
+        v = self.view
+        if v is None:
+            left.add("Light Placer 3D Viewer", hud.ACCENT, bold=True)
+            if self.world.dataset.files:
+                left.add("Press Down to show the first entry of the loaded file, or pick a search "
+                         "result in the editor and press 'View in 3D' (F3).", hud.TEXT)
+            else:
+                left.add("Load a Light Placer file or folder in the editor; its entries show here.", hud.TEXT)
+        else:
+            t = v.target
+            head = "%s  %s" % ("Model" if t.kind == "model" else "Form", t.text)
+            if len(self.targets) > 1:
+                head += "   (%d of %d - PgUp/PgDn)" % (self.target_index + 1, len(self.targets))
+            left.add(head, hud.ACCENT, bold=True)
+            if t.kind == "form" and t.form_desc:
+                left.add(t.form_desc, hud.DIM)
+            if t.model:
+                left.add("mesh: %s" % scene.mesh_path(t.model), hud.DIM)
+            if v.mesh_origin:
+                left.add("from: %s" % v.mesh_origin, hud.DIM)
+            if t.note:
+                left.add(t.note, hud.WARN)
+            for p in v.problems:
+                left.add(p, hud.ERR if v.nif is None else hud.WARN)
+            scope = ("every loaded file's groups for this object (A)" if self.show_all
+                     else "this entry only (A: every loaded file)")
+            left.add("Showing %s: %d group%s, %d light%s" % (scope, len(v.reports), "" if len(v.reports) == 1 else "s",
+                                                            len(v.lights), "" if len(v.lights) == 1 else "s"), hud.TEXT)
+            if self.opts["solo"]:
+                left.add("SOLO: only the selected light shines (S)", hud.WARN, bold=True)
+            left.gap()
+            shown = 0
+            for i, L in enumerate(v.lights):
+                if shown >= 16:
+                    left.add("... %d more (Tab to step through)" % (len(v.lights) - shown), hud.DIM)
+                    break
+                c = np.abs(np.array(L.color, float))
+                sw = tuple(np.clip(c / max(c.max(), 1e-6) * 255, 0, 255)) if c.max() > 0 else (90, 90, 90)
+                mark = ">" if i == self.selected else " "
+                txt = "%s %s  %s  r %.0f  fade %.2f%s%s" % (
+                    mark, L.light_edid, L.attach, L.radius, L.json_fade,
+                    "  shadow" if L.shadow else "", "  ISL" if L.isl else "")
+                col = hud.DIM if L.hidden_reason else (hud.TEXT if i == self.selected else hud.DIM)
+                if i == self.selected:
+                    col = hud.ACCENT
+                left.add(txt, col, bold=(i == self.selected), swatch=sw)
+                shown += 1
+            if len(v.lights) > gfx.MAX_LIGHTS:
+                left.add("Only the first %d lights shine in this preview." % gfx.MAX_LIGHTS, hud.WARN)
+            bad = [r for r in v.reports if r.status != "placed"]
+            for r in bad[:6]:
+                left.add("%s: %s" % (r.light_field or "(no light)", r.reason or r.status), hud.ERR)
+            for r in v.reports:
+                for e in r.extras:
+                    if e.startswith("KEY "):
+                        left.add("%s entry %d lights[%d]: %s" % (os.path.basename(r.group[0]), r.group[1],
+                                                                r.group[2], e), hud.ERR)
+        panels = [(left, "tl")]
+        if v is not None and self.selected is not None and self.selected < len(v.lights):
+            panels.append((self._detail_panel(v, v.lights[self.selected], w), "tr"))
+        bottom = hud.Panel(min(w - 20, 760), size=13)
+        if self.opts["help"]:
+            for line in KEYS_HELP:
+                bottom.add(line, hud.DIM)
+        mode = {0: "lit", 1: "unlit", 2: "normals", 3: "grey clay",
+                4: "reach map of the selected light"}.get(self.opts["mode"], "lit")
+        bottom.add("view: %s   exposure %.2f   ambient %d/3   rings %s   %s%s" % (
+            mode, self.opts["exposure"], self.opts["ambient_level"], ["off", "selected", "all"][self.opts["rings"]],
+            "shadows on" if self.opts["shadows"] else "shadows off",
+            ("   grid %g units" % getattr(self, "grid_step", 0)) if self.opts["grid"] else ""), hud.TEXT)
+        if self.hover_node:
+            bottom.add("node: %s" % self.hover_node, hud.ACCENT, bold=True)
+        if self.tex_pending:
+            bottom.add("loading %d texture%s..." % (len(self.tex_pending), "" if len(self.tex_pending) == 1 else "s"), hud.DIM)
+        bottom.add(self.status, self.status_color)
+        panels.append((bottom, "bl"))
+        return hud.render((w, h), panels)
+
+    def _detail_panel(self, v, L, w):
+        p = hud.Panel(min(430, max(int(w * 0.34), 250)))
+        p.add(L.light_edid, hud.ACCENT, bold=True)
+        p.add(L.light_desc, hud.DIM)
+        p.add("group: %s  entry %d  lights[%d]" % (os.path.basename(L.group[0]), L.group[1], L.group[2]), hud.DIM)
+        p.add("attach: %s" % L.attach)
+        p.add("position: %.1f, %.1f, %.1f" % tuple(L.position))
+        c = L.color
+        p.add("color: %.3f %.3f %.3f  (%s)" % (c[0], c[1], c[2], L.color_from),
+              swatch=tuple(np.clip(np.abs(np.array(c)) / max(max(abs(x) for x in c), 1e-6) * 255, 0, 255)))
+        if L.isl:
+            p.add("inverse square (CS): fade %.3f, shader brightness %.3f" % (L.json_fade, L.fade))
+            p.add("reach %.1f (from brightness, size %.3f, cutoff %.3f)" % (L.radius, L.size, L.cutoff))
+            p.add("Light Placer radius %.1f is not used by inverse-square lights" % L.lp_radius, hud.DIM)
+        else:
+            p.add("radius %.1f   fade %.3f" % (L.radius, L.fade))
+        if L.shadow:
+            p.add("shadow caster  depth bias %g  %s" % (L.shadow_bias, "" if L.fov_deg >= 360 else
+                                                       "(%g deg; drawn as omni here)" % L.fov_deg))
+        if L.portal_strict:
+            p.add("portal strict", hud.DIM)
+        if L.lp_flags:
+            p.add("flags: %s" % "|".join(L.lp_flags), hud.DIM)
+        if L.ligh_flags:
+            p.add("LIGH flags: %s" % ", ".join(L.ligh_flags), hud.DIM)
+        if L.hidden_reason:
+            p.add("hidden in game: %s" % L.hidden_reason, hud.WARN)
+        rep = next((r for r in v.reports if r.group == L.group), None)
+        if rep:
+            for f in rep.filters:
+                p.add(f, hud.WARN)
+            for e in rep.extras:
+                p.add(e, hud.ERR if e.startswith("KEY ") else hud.DIM)
+        p.add("brightness at 50%% reach: %.0f%%" % (100 * L.intensity_at(L.radius * 0.5) /
+                                                   max(L.intensity_at(0.0), 1e-9)), hud.DIM)
+        return p
+
+    # ------------------------------------------------------------------ loop
+
+    def draw(self, fbo=None, size=None):
+        if size is None:
+            size = self.glfw.get_framebuffer_size(self.win)
+        if size[0] <= 0 or size[1] <= 0:
+            return
+        if self.hud_dirty or getattr(self, "_hud_size", None) != size:
+            self.rend.set_hud(self._hud(size))
+            self._hud_size = size
+            self.hud_dirty = False
+        view, proj, eye = self.matrices(size)
+        o = dict(self.opts)
+        o["ambient"] = self.ambients[self.opts["ambient_level"]]
+        o["reach_light"] = self.selected if self.selected is not None else -1
+        if fbo is not None:
+            self.rend.render(fbo, size, view, proj, eye, o)
+            return
+        # the window: drawn 4x multisampled off screen, then resolved onto it
+        size = tuple(size)
+        if getattr(self, "_msaa_size", None) != size:
+            for b in getattr(self, "_msaa_bufs", []):
+                b.release()
+            if getattr(self, "_msaa", None) is not None:
+                self._msaa.release()
+            self._msaa_bufs = [self.ctx.renderbuffer(size, 4, samples=4),
+                               self.ctx.depth_renderbuffer(size, samples=4)]
+            self._msaa = self.ctx.framebuffer(color_attachments=[self._msaa_bufs[0]],
+                                              depth_attachment=self._msaa_bufs[1])
+            self._msaa_size = size
+        self.rend.render(self._msaa, size, view, proj, eye, o)
+        self.ctx.copy_framebuffer(self.ctx.screen, self._msaa)
+
+    def handle_ipc(self, msg):
+        cmd = msg.get("cmd")
+        if cmd == "dataset":
+            self.world.dataset.set_all(msg.get("files") or {})
+            self.refresh()
+        elif cmd == "file":
+            self.world.dataset.set_file(msg.get("path"), msg.get("data"))
+            if self.request and (msg.get("path") == self.request[0] or self.show_all):
+                self.refresh()
+        elif cmd == "show":
+            path, entry, light = msg.get("path"), int(msg.get("entry", 0)), msg.get("light")
+            same = (self.request is not None and self.view is not None
+                    and tuple(self.request[:2]) == (path, entry))
+            # another light of the entry on screen: keep the camera and the model / form shown
+            self.show(path, entry, light, keep_camera=same,
+                      target_index=self.target_index if same else None)
+            self.raise_window()
+        elif cmd == "source":
+            new = {k: msg.get(k) for k in ("mo2_ini", "mo2_profile", "data_dir") if msg.get(k)}
+            if new == self.settings and getattr(self, "_source_state", None) in ("loading", "ready"):
+                return                       # nothing changed
+            self.settings = new
+            self._source_state = None
+            self.world.clear_cache()
+            self.rend.drop_textures()        # the same path can be another file in another setup
+            self.tex_failed.clear()
+            if self.request:
+                self.ensure_source(self.request[0])
+                self._pending_show = (*self.request, True, self.target_index)
+        elif cmd == "raise":
+            self.raise_window()
+        elif cmd == "clear":
+            self.request = None
+            self.targets = []
+            self.view = None
+            self.selected = None
+            self.rend.clear_scene()
+            self.rend.set_lights([], [])
+            self._rebuild_overlays()
+            self.status = "The entry shown before was removed or moved by an edit - pick it again."
+            self.status_color = hud.WARN
+            self.glfw.set_window_title(self.win, "Light Placer 3D Viewer")
+        elif cmd == "select":
+            i = msg.get("index")
+            if self.view is not None and isinstance(i, int) and 0 <= i < len(self.view.lights):
+                self.select(i, tell_editor=bool(msg.get("tell")))
+        elif cmd == "shot":
+            # a picture of the current view (used by tests and for sharing a setup)
+            size = tuple(msg.get("size") or (1280, 800))
+            self.screenshot(msg["path"], size)
+            v = self.view
+            _emit({"event": "shot", "path": msg["path"], "status": self.status,
+                   "lights": [{"light": L.light_edid, "attach": L.attach, "radius": round(L.radius, 2),
+                               "fade": round(L.json_fade, 3),
+                               "position": [round(float(x), 2) for x in L.position]}
+                              for L in (v.lights if v else [])]})
+        elif cmd == "quit":
+            self.running = False
+
+    def raise_window(self):
+        g = self.glfw
+        if os.environ.get("LIGHTVIEW_HIDDEN") == "1":       # test runs keep the window hidden
+            return
+        try:
+            g.restore_window(self.win)
+            g.show_window(self.win)
+            g.focus_window(self.win)
+        except Exception:
+            pass
+
+    def run(self, ipc_q: queue.Queue | None = None):
+        g = self.glfw
+        _emit({"event": "ready"})
+        while self.running and not g.window_should_close(self.win):
+            if self.dirty:
+                g.poll_events()
+            else:
+                g.wait_events_timeout(0.25)
+            if ipc_q is not None:
+                while True:
+                    try:
+                        msg = ipc_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if msg is None:
+                        self.running = False
+                        break
+                    self.handle_ipc(msg)
+            self._drain()
+            if self.dirty:
+                self.dirty = False
+                self.draw()
+                g.swap_buffers(self.win)
+        self.tex_pool.shutdown(wait=False, cancel_futures=True)
+        g.terminate()
+
+    def screenshot(self, path, size=(1280, 800)):
+        from PIL import Image
+        bufs = [self.ctx.renderbuffer(size, 4, samples=4), self.ctx.depth_renderbuffer(size, samples=4),
+                self.ctx.renderbuffer(size, 4)]
+        fbo = self.ctx.framebuffer(color_attachments=[bufs[0]], depth_attachment=bufs[1])
+        out = self.ctx.framebuffer(color_attachments=[bufs[2]])
+        try:
+            self.hud_dirty = True
+            self.draw(fbo, size)
+            self.ctx.copy_framebuffer(out, fbo)
+            data = out.read(components=3)
+            img = Image.frombytes("RGB", size, data).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+            img.save(path)
+        finally:
+            fbo.release()
+            out.release()
+            for b in bufs:
+                b.release()
+            self.hud_dirty = True
+            self._mark()
+
+
+def _stdin_reader(q: queue.Queue, wake):
+    try:
+        src = open(0, "rb", closefd=False)
+    except OSError:
+        q.put(None)
+        wake()
+        return
+    for line in src:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            q.put(json.loads(line.decode("utf-8", "replace")))
+        except ValueError:
+            continue
+        wake()
+    q.put(None)       # the editor went away
+    wake()
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(description="Light Placer 3D Viewer")
+    ap.add_argument("--json", help="open this Light Placer file (standalone)")
+    ap.add_argument("--entry", type=int, default=0)
+    ap.add_argument("--light", type=int, default=None)
+    ap.add_argument("--target", type=int, default=0, help="which model / form of the entry")
+    ap.add_argument("--mo2-ini")
+    ap.add_argument("--mo2-profile")
+    ap.add_argument("--data-dir")
+    ap.add_argument("--all", action="store_true", help="show every loaded file's groups for the object")
+    ap.add_argument("--shot", help="render one picture to this PNG and exit")
+    ap.add_argument("--shot-size", default="1280x800")
+    ap.add_argument("--yaw", type=float)
+    ap.add_argument("--pitch", type=float)
+    ap.add_argument("--zoom", type=float, default=1.0)
+    ap.add_argument("--mode", type=int)
+    ap.add_argument("--solo", action="store_true")
+    ap.add_argument("--select", type=int)
+    ap.add_argument("--ipc", action="store_true", help="take commands on stdin (from the editor)")
+    ap.add_argument("--opt", action="append", default=[], help="view option key=value (picture tests)")
+    args, _rest = ap.parse_known_args(argv)
+    # a windowed (packed) program has no sys.stderr: send errors to the pipe the editor
+    # gave as stderr (its log file), so a failure is never silent
+    if sys.stderr is None:
+        try:
+            sys.stderr = open(2, "w", encoding="utf-8", errors="replace", buffering=1, closefd=False)
+        except OSError:
+            try:
+                from .link import log_path
+                sys.stderr = open(log_path(), "a", encoding="utf-8", errors="replace", buffering=1)
+            except OSError:
+                pass
+
+    shot = bool(args.shot)
+    hidden = shot or os.environ.get("LIGHTVIEW_HIDDEN") == "1"
+    global _OUT
+    if args.ipc:
+        try:
+            _OUT = open(1, "wb", buffering=0, closefd=False)
+        except OSError:
+            _OUT = None
+    v = Viewer(visible=not hidden, standalone=not args.ipc)
+    for k in ("mo2_ini", "mo2_profile", "data_dir"):
+        if getattr(args, k):
+            v.settings[k] = getattr(args, k)
+    if args.all:
+        v.show_all = True
+    ipc_q = None
+    if args.ipc:
+        ipc_q = queue.Queue()
+        threading.Thread(target=_stdin_reader, args=(ipc_q, v._wake), daemon=True).start()
+    if args.json:
+        folder_files = {}
+        p = os.path.abspath(args.json)
+        with open(p, "rb") as f:
+            folder_files[p] = json.loads(f.read().decode("utf-8-sig"))
+        v.world.dataset.set_all(folder_files)
+        v.show(p, args.entry, args.light, target_index=args.target)
+    if not shot:
+        v.run(ipc_q)
+        return 0
+    # picture mode: wait for the view and its textures, then draw once
+    deadline = time.time() + 600
+    while time.time() < deadline:
+        v.glfw.poll_events()
+        v._drain()
+        if v.view is not None and not v.tex_pending and getattr(v, "_source_state", "") == "ready":
+            break
+        if getattr(v, "_source_state", "") == "failed":
+            break
+        time.sleep(0.05)
+    if args.yaw is not None:
+        v.yaw = math.radians(args.yaw)
+    if args.pitch is not None:
+        v.pitch = math.radians(args.pitch)
+    v.dist *= args.zoom
+    if args.mode is not None:
+        v.opts["mode"] = args.mode
+    if args.select is not None and v.view and args.select < len(v.view.lights):
+        v.selected = args.select
+    if args.solo:
+        v.opts["solo"] = True
+    for kv in args.opt:
+        k, _, val = kv.partition("=")
+        if k in v.opts:
+            cur = v.opts[k]
+            v.opts[k] = (val.lower() in ("1", "true", "on", "yes")) if isinstance(cur, bool) else type(cur)(val)
+    v.update_lights()
+    w, h = (int(x) for x in args.shot_size.lower().split("x"))
+    v.screenshot(args.shot, (w, h))
+    print(json.dumps({"shot": args.shot, "status": v.status,
+                      "lights": [(L.light_edid, L.attach, [round(float(x), 2) for x in L.position])
+                                 for L in (v.view.lights if v.view else [])],
+                      "textures_failed": v.tex_failed}))
+    v.glfw.terminate()
+    return 0
