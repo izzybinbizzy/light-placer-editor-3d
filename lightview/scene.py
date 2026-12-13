@@ -447,14 +447,49 @@ class World:
         rgba[:, :, 3] = 255
         return rgba
 
-    def surroundings(self, t: Target, which: int, radius: float, limit: int, progress=None) -> dict:
+    def filter_forms(self, path, ei, li=None) -> tuple:
+        """The whiteList / blackList forms of an entry's lights (one light when li is given),
+        as form keys."""
+        e = self.dataset.entry(path, ei)
+        white, black = set(), set()
+        if not isinstance(e, dict) or self.records is None:
+            return white, black
+        lights = e.get("lights") or []
+        if li is not None and 0 <= li < len(lights):
+            lights = [lights[li]]
+        for le in lights:
+            if not isinstance(le, dict):
+                continue
+            for name, dst in (("whiteList", white), ("blackList", black)):
+                for s in le.get(name) or []:
+                    k = self.records.key_from_string(str(s))
+                    if k is not None:
+                        dst.add(k)
+        return white, black
+
+    def surroundings(self, t: Target, which: int, radius: float, limit: int, progress=None,
+                     white=(), black=()) -> dict:
         """What stands around placement `which` of the target in the game world, in the target's
-        own space (the target at the origin, as the viewer draws it)."""
+        own space (the target at the origin, as the viewer draws it). Placements the light's
+        whiteList names (the reference, its cell or its worldspace) come first, blacklisted
+        ones last - the light is placed only where the filter lets it."""
         pl = self.placements(progress)
         # a form entry lights that form only; a model entry every form using the model
         hits = pl.find(t.form_key, None) if t.kind == "form" else pl.find(None, t.model)
+        listed = 0
+        if len(hits) and (white or black):
+            def mark(keys):
+                ints = [v for v in (pl.form_int(k) for k in keys) if v is not None]
+                if not ints:
+                    return np.zeros(len(hits), bool)
+                a = np.array(ints, np.int64)
+                return np.isin(hits["key"], a) | np.isin(hits["cell"], a) | np.isin(hits["world"], a)
+            w, b = mark(white), mark(black)
+            rank = np.where(b, 2, np.where(w, 0, 1 if white else 0))
+            hits = hits[np.argsort(rank, kind="stable")]
+            listed = int((w & ~b).sum()) if white else 0
         out = {"count": len(hits), "which": 0, "groups": [], "where": "", "objects": 0, "ground": [],
-               "scale": 1.0}
+               "scale": 1.0, "listed": listed, "white": bool(white)}
         if not len(hits):
             out["where"] = "not placed anywhere in the load order"
             return out
@@ -492,7 +527,9 @@ class World:
                     cache.pop(next(iter(cache)))
                 cache[key] = img
             out["ground"].append((c["pos"], c["nrm"], c["uv"], c["idx"], inv, key, img))
-        out["where"] = "cell %s at (%.0f, %.0f, %.0f)" % (pl.describe_cell(ref), *(float(x) for x in ref["pos"]))
+        out["where"] = "cell %s at (%.0f, %.0f, %.0f)%s" % (
+            pl.describe_cell(ref), *(float(x) for x in ref["pos"]),
+            " - starts disabled (a quest turns it on), shown with its set" if int(ref["flags"]) & refs.FLAG_DISABLED else "")
         return out
 
     def build_view(self, t: Target, ref_scale: float = 1.0, only: list | None = None,

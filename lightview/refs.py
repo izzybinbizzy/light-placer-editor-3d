@@ -508,10 +508,12 @@ class Placements:
         return hit[np.lexsort((hit["key"], (hit["flags"] & FLAG_DISABLED) != 0))]
 
     def around(self, ref, radius: float, limit: int) -> np.ndarray:
-        """References near `ref`: its own cell (an interior) or its worldspace, nearest first;
-        objects a quest turns on later are left out."""
+        """References near `ref`: its own cell (an interior) or its worldspace, nearest first.
+        Objects a quest turns on later are left out - unless `ref` is one of them itself: then it
+        is shown among the set it is enabled with (such sets are often parked out of sight)."""
         r = self.refs
-        r = r[(r["flags"] & FLAG_DISABLED) == 0]
+        if not int(ref["flags"]) & FLAG_DISABLED:
+            r = r[(r["flags"] & FLAG_DISABLED) == 0]
         if int(ref["world"]) < 0:
             near = r[(r["world"] < 0) & (r["cell"] == ref["cell"])]
         else:

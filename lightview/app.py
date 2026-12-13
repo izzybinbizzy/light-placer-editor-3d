@@ -119,7 +119,7 @@ class Viewer:
         self.opts = {"mode": 0, "textures": True, "shadows": True, "markers": True, "rings": 1,
                      "nodes": False, "grid": True, "headlight": False, "solo": False,
                      "exposure": 1.0, "ambient_level": 1, "wireframe": False, "two_sided": False,
-                     "help": True, "world": False, "world_which": 0}
+                     "help": True, "world": True, "world_which": 0}
         self.ambients = [(0.0, 0.0, 0.0), (0.035, 0.035, 0.045), (0.09, 0.09, 0.1), (0.22, 0.22, 0.24)]
         # camera
         self.target = np.zeros(3)
@@ -209,8 +209,12 @@ class Viewer:
                     ctx = {"count": 0, "where": "not shown - %s" % (t.note or "no object to place"),
                            "groups": [], "ground": [], "which": 0, "objects": 0, "scale": 1.0}
                 else:
+                    white, black = set(), set()
+                    if self.request is not None:
+                        white, black = self.world.filter_forms(*self.request[:3])
                     ctx = self.world.surroundings(t, self.opts.get("world_which", 0),
-                                                  WORLD_RADIUS, WORLD_LIMIT, progress=self._progress)
+                                                  WORLD_RADIUS, WORLD_LIMIT, progress=self._progress,
+                                                  white=white, black=black)
             except Exception as e:          # the object itself is still shown without them
                 ctx = {"count": 0, "where": "could not be read (%s)" % e, "groups": [], "ground": [],
                        "which": 0, "objects": 0, "scale": 1.0}
@@ -713,6 +717,11 @@ class Viewer:
                 else:
                     left.add("Surroundings: placement %d of %d (, / .) - %s - %d objects within %d units" % (
                         ctx["which"] + 1, ctx["count"], ctx["where"], ctx["objects"], WORLD_RADIUS), hud.TEXT)
+                    if ctx.get("white"):
+                        if ctx["which"] < ctx.get("listed", 0):
+                            left.add("   a place the whiteList names (%d of the %d)" % (ctx["listed"], ctx["count"]), hud.OK)
+                        else:
+                            left.add("   not named in the whiteList - Light Placer puts no light here in game", hud.WARN)
             if self.opts["solo"]:
                 left.add("SOLO: only the selected light shines (S)", hud.WARN, bold=True)
             left.gap()
