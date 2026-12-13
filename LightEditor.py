@@ -1464,7 +1464,7 @@ class LightPlacerApp(ctk.CTk):
         self._v3d_profile_entry = themed_entry(v3d_row, self._v3d_profile_var, width=110,
                                                placeholder_text="MO2's own")
         self._v3d_profile_entry.pack(side="left", padx=(0, 8))
-        themed_button(v3d_row, "Open SlopSkope", self._open_viewer, accent=True,
+        themed_button(v3d_row, "Open 3D Viewer", self._open_viewer, accent=True,
                       width=130, height=30).pack(side="left")
         for var in (self._v3d_path_var, self._v3d_profile_var):
             var.trace_add("write", lambda *_: self._v3d_settings_edited())
@@ -1709,11 +1709,11 @@ class LightPlacerApp(ctk.CTk):
             return
         pick = self._first_entry_to_show()
         if pick is None:
-            self._log("INFO", "SlopSkope opened. Load a Light Placer file or folder to see its lights.")
+            self._log("INFO", "3D viewer opened. Load a Light Placer file or folder to see its lights.")
             self._viewer.send({"cmd": "raise"})
             return
         self._view_in_3d(*pick)
-        self._log("INFO", f'SlopSkope: showing "{pick[0].name}" entry {pick[1]}. In the viewer, '
+        self._log("INFO", f'3D viewer: showing "{pick[0].name}" entry {pick[1]}. In the viewer, '
                           "Up / Down steps through the file's entries; in the search results, "
                           "'View in 3D' (F3) shows the row you pick.")
 
@@ -1734,17 +1734,17 @@ class LightPlacerApp(ctk.CTk):
             if not self._busy:
                 self._set_status("3D: " + text[:70])
             if msg.get("view"):
-                self._log("OK" if not msg.get("problems") else "WARN", "SlopSkope: " + text)
+                self._log("OK" if not msg.get("problems") else "WARN", "3D viewer: " + text)
                 for p in (msg.get("problems") or [])[:4]:
-                    self._log("WARN", "SlopSkope: " + str(p))
+                    self._log("WARN", "3D viewer: " + str(p))
             elif text.startswith(("Error", "No game data", "Could not")):
-                self._log("ERROR", "SlopSkope: " + text)
+                self._log("ERROR", "3D viewer: " + text)
             elif text.startswith("Load order read"):
-                self._log("INFO", "SlopSkope: " + text)
+                self._log("INFO", "3D viewer: " + text)
         elif ev == "ready":
-            self._log("INFO", "SlopSkope opened.")
+            self._log("INFO", "3D viewer opened.")
         elif ev == "error":
-            self._log("ERROR", msg.get("text", "SlopSkope error"))
+            self._log("ERROR", msg.get("text", "3D viewer error"))
         elif ev == "closed":
             self._viewer_last = None
             if not self._busy:
@@ -1756,7 +1756,7 @@ class LightPlacerApp(ctk.CTk):
                     tail = f.read().decode("utf-8", "replace")[-600:].strip()
             except OSError:
                 pass
-            self._log("WARN", "SlopSkope closed." + (" Its last words: " + tail if tail else ""))
+            self._log("WARN", "3D viewer closed." + (" Its last words: " + tail if tail else ""))
 
     # -- Logging ------------------------------------------------------------
 

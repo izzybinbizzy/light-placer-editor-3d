@@ -1,5 +1,5 @@
 """
-SlopSkope, the 3D viewer window: glfw + moderngl, one process beside the editor.
+The 3D viewer window: glfw + moderngl, one process beside the editor.
 
 The editor talks to it with JSON lines on stdin:
   {"cmd": "dataset", "files": {path: [...]}}           every loaded Light Placer file
@@ -86,7 +86,7 @@ class Viewer:
         glfw.window_hint(glfw.OPENGL_FORWARD_COMPAT, True)
         glfw.window_hint(glfw.SAMPLES, 4)
         glfw.window_hint(glfw.VISIBLE, bool(visible))
-        self.win = glfw.create_window(width, height, "SlopSkope", None, None)
+        self.win = glfw.create_window(width, height, "Light Placer 3D Viewer", None, None)
         if not self.win:
             glfw.terminate()
             raise RuntimeError("could not open an OpenGL 3.3 window")
@@ -368,7 +368,7 @@ class Viewer:
         _emit({"event": "status", "text": msg, "view": True,
                "problems": list(v.problems) + [r.reason for r in v.reports if r.status != "placed"]})
         self.status_color = hud.ERR if (v.problems and v.nif is None) else (hud.WARN if n_drop or v.problems else hud.OK)
-        self.glfw.set_window_title(self.win, "SlopSkope - %s" % tgt.text)
+        self.glfw.set_window_title(self.win, "Light Placer 3D Viewer - %s" % tgt.text)
 
     def update_lights(self):
         v = self.view
@@ -675,7 +675,7 @@ class Viewer:
         left = hud.Panel(min(560, max(int(w * 0.42), 280)))
         v = self.view
         if v is None:
-            left.add("SlopSkope", hud.ACCENT, bold=True)
+            left.add("Light Placer 3D Viewer", hud.ACCENT, bold=True)
             if self.world.dataset.files:
                 left.add("Press Down to show the first entry of the loaded file, or pick a search "
                          "result in the editor and press 'View in 3D' (F3).", hud.TEXT)
@@ -896,7 +896,7 @@ class Viewer:
             self._rebuild_overlays()
             self.status = "The entry shown before was removed or moved by an edit - pick it again."
             self.status_color = hud.WARN
-            self.glfw.set_window_title(self.win, "SlopSkope")
+            self.glfw.set_window_title(self.win, "Light Placer 3D Viewer")
         elif cmd == "select":
             i = msg.get("index")
             if self.view is not None and isinstance(i, int) and 0 <= i < len(self.view.lights):
@@ -996,7 +996,7 @@ def _stdin_reader(q: queue.Queue, wake):
 
 def main(argv=None):
     import argparse
-    ap = argparse.ArgumentParser(description="SlopSkope - the Light Placer 3D view")
+    ap = argparse.ArgumentParser(description="Light Placer 3D Viewer")
     ap.add_argument("--json", help="open this Light Placer file (standalone)")
     ap.add_argument("--entry", type=int, default=0)
     ap.add_argument("--light", type=int, default=None)

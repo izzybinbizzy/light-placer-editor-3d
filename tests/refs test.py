@@ -1,4 +1,4 @@
-"""Off-game test of SlopSkope's world reading (lightview/refs.py) on two small synthetic plugins.
+"""Off-game test of the 3D viewer's world reading (lightview/refs.py) on two small synthetic plugins.
 
 Base.esm: a worldspace with one exterior cell (grid 0, 0) holding a LAND (heights, a base
 texture, one alpha layer) and a REFR (scale 2, turned 90 degrees); an interior cell with a

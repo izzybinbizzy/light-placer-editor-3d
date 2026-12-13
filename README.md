@@ -16,7 +16,7 @@ Laminin's Light Placer Editor (`LightEditor original.py`, as he sent it 2026-12-
 
 - a **3D VIEWER** section: where the game data comes from (Auto = the MO2 instance or Data
   folder the loaded files live in; or a ModOrganizer.ini + profile; or a Data folder) and
-  **Open SlopSkope** (the 3D view), which shows the selected search result, else the first result, else
+  **Open 3D Viewer**, which shows the selected search result, else the first result, else
   the first entry of the loaded files (and the first entry of every newly loaded file);
   in the viewer Up / Down steps through the file's entries;
 - the viewer's progress and results in the editor's title bar and log (its errors too);
@@ -25,9 +25,9 @@ Laminin's Light Placer Editor (`LightEditor original.py`, as he sent it 2026-12-
   3D selects its row in the results;
 - `--lightview` starts the same program as the viewer (one exe carries both).
 
-## SlopSkope, the 3D view (lightview\)
+## The viewer (lightview\)
 
-Press **C** in SlopSkope to show the object where the game places it: every object
+Press **C** in the viewer to show the object where the game places it: every object
 placed within 2048 units of it in its cell (an interior) or worldspace, drawn and lit by
 the entry's lights; **,** and **.** step through its placements. Objects a quest turns on
 later and editor markers are left out. Outdoors the ground is drawn from the game's

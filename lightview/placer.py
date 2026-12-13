@@ -118,7 +118,7 @@ class Settings:
     fade_mult: float = 1.0
     ref_scale: float = 1.0
     # what an IgnoreScale light's radius / fade is multiplied by: 1 in game units; in a view
-    # drawn in the placed reference's own scale (SlopSkope's surroundings), 1 / that scale
+    # drawn in the placed reference's own scale (the 3D viewer's surroundings), 1 / that scale
     ignore_scale: float = 1.0
 
 

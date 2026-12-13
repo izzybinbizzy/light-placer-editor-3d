@@ -1,7 +1,7 @@
 """
 Where things stand in the game world: every placed object reference (REFR) of the load
 order, the exterior cells' grid spots, the worldspaces and the ground (LAND), for
-SlopSkope's surroundings view.
+the 3D viewer's surroundings view.
 
 Each plugin's CELL and WRLD groups are walked once; a REFR gives its base object (NAME),
 position and rotation (DATA: 3 floats each, rotation in radians) and scale (XSCL). The
