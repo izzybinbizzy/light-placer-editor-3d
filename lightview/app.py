@@ -1,5 +1,5 @@
 """
-The 3D viewer window: glfw + moderngl, one process beside the editor.
+SlopSkope, the 3D viewer window: glfw + moderngl, one process beside the editor.
 
 The editor talks to it with JSON lines on stdin:
   {"cmd": "dataset", "files": {path: [...]}}           every loaded Light Placer file
@@ -31,10 +31,14 @@ import numpy as np
 
 from . import dds, gfx, hud, scene, vfs
 
+WORLD_RADIUS = 2048          # how far around the placement the surroundings reach (game units)
+WORLD_LIMIT = 600            # at most this many objects, nearest first
+
 KEYS_HELP = [
     "Left drag: orbit    Right / middle drag: pan    Wheel: zoom    Click a light: select it",
     "F frame model   L frame light   Tab next light   S solo light   A all groups for this object",
     "R radius rings   M markers   N node points   G grid   H fill light   P shadows   T textures",
+    "C surroundings: the objects placed around it in the game   , / . previous / next placement",
     "1 lit   2 unlit   3 normals   4 grey clay   5 reach map   W wireframe   B two-sided   +/- exposure   [ / ] ambient",
     "Up / Down: previous / next entry of the file   PgUp / PgDn: next model / form of this entry   F5 reload   F1 hide help",
 ]
@@ -79,7 +83,7 @@ class Viewer:
         glfw.window_hint(glfw.OPENGL_FORWARD_COMPAT, True)
         glfw.window_hint(glfw.SAMPLES, 4)
         glfw.window_hint(glfw.VISIBLE, bool(visible))
-        self.win = glfw.create_window(width, height, "Light Placer 3D Viewer", None, None)
+        self.win = glfw.create_window(width, height, "SlopSkope", None, None)
         if not self.win:
             glfw.terminate()
             raise RuntimeError("could not open an OpenGL 3.3 window")
@@ -111,7 +115,7 @@ class Viewer:
         self.opts = {"mode": 0, "textures": True, "shadows": True, "markers": True, "rings": 1,
                      "nodes": False, "grid": True, "headlight": False, "solo": False,
                      "exposure": 1.0, "ambient_level": 1, "wireframe": False, "two_sided": False,
-                     "help": True}
+                     "help": True, "world": False, "world_which": 0}
         self.ambients = [(0.0, 0.0, 0.0), (0.035, 0.035, 0.045), (0.09, 0.09, 0.1), (0.22, 0.22, 0.24)]
         # camera
         self.target = np.zeros(3)
@@ -192,6 +196,10 @@ class Viewer:
             return
         t0 = time.time()
         v = self.world.build_view(target, only=only)
+        v.context = None
+        if self.opts.get("world") and v.nif is not None:
+            v.context = self.world.surroundings(v.target, self.opts.get("world_which", 0),
+                                                WORLD_RADIUS, WORLD_LIMIT, progress=self._progress)
         v.build_ms = (time.time() - t0) * 1000
         self.result_q.put(("view", v, keep_camera))
 
@@ -304,6 +312,11 @@ class Viewer:
     def _apply_view(self, v, keep_camera):
         self.view = v
         self.rend.build_scene(v.nif, self._texture_request, self.world.texture_plan)
+        ctx = getattr(v, "context", None)
+        if ctx:
+            self.opts["world_which"] = ctx["which"]
+            for nf, mats in ctx["groups"]:
+                self.rend.add_instances(nf, mats, self._texture_request, self.world.texture_plan)
         if len(self.rend.textures) > 160:            # keep video memory in check over a long session
             self.rend.drop_textures({p.lower() for m in self.rend.meshes for p in m.textures.values()})
         center, radius, lo, hi = self.rend.bounds(solid_only=True)
@@ -336,7 +349,7 @@ class Viewer:
         _emit({"event": "status", "text": msg, "view": True,
                "problems": list(v.problems) + [r.reason for r in v.reports if r.status != "placed"]})
         self.status_color = hud.ERR if (v.problems and v.nif is None) else (hud.WARN if n_drop or v.problems else hud.OK)
-        self.glfw.set_window_title(self.win, "Light Placer 3D Viewer - %s" % tgt.text)
+        self.glfw.set_window_title(self.win, "SlopSkope - %s" % tgt.text)
 
     def update_lights(self):
         v = self.view
@@ -626,6 +639,12 @@ class Viewer:
             self.refresh()
         elif key == g.KEY_F1:
             o["help"] = not o["help"]
+        elif key == g.KEY_C:
+            o["world"] = not o["world"]
+            self.refresh()
+        elif key in (g.KEY_COMMA, g.KEY_PERIOD) and o["world"]:
+            o["world_which"] = o["world_which"] + (1 if key == g.KEY_PERIOD else -1)
+            self.refresh()
         if relight:
             self.update_lights()
         self._mark()
@@ -637,7 +656,7 @@ class Viewer:
         left = hud.Panel(min(560, max(int(w * 0.42), 280)))
         v = self.view
         if v is None:
-            left.add("Light Placer 3D Viewer", hud.ACCENT, bold=True)
+            left.add("SlopSkope", hud.ACCENT, bold=True)
             if self.world.dataset.files:
                 left.add("Press Down to show the first entry of the loaded file, or pick a search "
                          "result in the editor and press 'View in 3D' (F3).", hud.TEXT)
@@ -663,6 +682,15 @@ class Viewer:
                      else "this entry only (A: every loaded file)")
             left.add("Showing %s: %d group%s, %d light%s" % (scope, len(v.reports), "" if len(v.reports) == 1 else "s",
                                                             len(v.lights), "" if len(v.lights) == 1 else "s"), hud.TEXT)
+            ctx = getattr(v, "context", None)
+            if self.opts["world"]:
+                if ctx is None:
+                    left.add("Surroundings: loading...", hud.DIM)
+                elif not ctx["count"]:
+                    left.add("Surroundings: %s" % ctx["where"], hud.WARN)
+                else:
+                    left.add("Surroundings: placement %d of %d (, / .) - %s - %d objects within %d units" % (
+                        ctx["which"] + 1, ctx["count"], ctx["where"], ctx["objects"], WORLD_RADIUS), hud.TEXT)
             if self.opts["solo"]:
                 left.add("SOLO: only the selected light shines (S)", hud.WARN, bold=True)
             left.gap()
@@ -824,7 +852,7 @@ class Viewer:
             self._rebuild_overlays()
             self.status = "The entry shown before was removed or moved by an edit - pick it again."
             self.status_color = hud.WARN
-            self.glfw.set_window_title(self.win, "Light Placer 3D Viewer")
+            self.glfw.set_window_title(self.win, "SlopSkope")
         elif cmd == "select":
             i = msg.get("index")
             if self.view is not None and isinstance(i, int) and 0 <= i < len(self.view.lights):
@@ -924,7 +952,7 @@ def _stdin_reader(q: queue.Queue, wake):
 
 def main(argv=None):
     import argparse
-    ap = argparse.ArgumentParser(description="Light Placer 3D Viewer")
+    ap = argparse.ArgumentParser(description="SlopSkope - the Light Placer 3D view")
     ap.add_argument("--json", help="open this Light Placer file (standalone)")
     ap.add_argument("--entry", type=int, default=0)
     ap.add_argument("--light", type=int, default=None)
@@ -974,6 +1002,11 @@ def main(argv=None):
     if args.ipc:
         ipc_q = queue.Queue()
         threading.Thread(target=_stdin_reader, args=(ipc_q, v._wake), daemon=True).start()
+    for kv in args.opt:                 # options that shape the build (surroundings) go in first
+        k, _, val = kv.partition("=")
+        if k in ("world", "world_which") and k in v.opts:
+            cur = v.opts[k]
+            v.opts[k] = (val.lower() in ("1", "true", "on", "yes")) if isinstance(cur, bool) else type(cur)(val)
     if args.json:
         folder_files = {}
         p = os.path.abspath(args.json)

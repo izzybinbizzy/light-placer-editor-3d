@@ -13,6 +13,7 @@ Nothing is drawn while nothing changes: the window waits for events.
 """
 from __future__ import annotations
 
+import copy
 import math
 import struct
 
@@ -376,7 +377,7 @@ def compute_tangents(pos, nrm, uv, idx):
 class Mesh:
     __slots__ = ("vao", "shadow_vao", "vbo", "ibo", "model", "normal_mat", "shape", "count",
                  "blend", "center", "textures", "double_sided", "alpha", "name", "lo", "hi",
-                 "emissive_override", "pbr")
+                 "emissive_override", "pbr", "local_corners", "context", "shared")
 
 
 class Renderer:
@@ -434,6 +435,8 @@ class Renderer:
 
     def clear_scene(self):
         for m in self.meshes:
+            if getattr(m, "shared", False):
+                continue            # an instance: its buffers belong to the first copy
             m.vao.release()
             m.shadow_vao.release()
             m.vbo.release()
@@ -446,8 +449,35 @@ class Renderer:
         """Upload every visible shape. texture_plan(shape) -> {"diffuse", "normal", "glow",
         "palette", "emissive", "pbr"}; texture_request(path) starts a texture load."""
         self.clear_scene()
+        self.meshes.extend(self._upload(nif_file, texture_request, texture_plan))
+        self.shadow_dirty = True
+
+    def add_instances(self, nif_file, matrices, texture_request, texture_plan=None):
+        """The surroundings: one upload of a model, drawn at every placement matrix (4x4).
+        Marked `context`, so framing the object and its lights leaves them out."""
+        base = self._upload(nif_file, texture_request, texture_plan)
+        local = [b.model.copy() for b in base]
+        for k, mat in enumerate(matrices):
+            for j, b in enumerate(base):
+                m = b if k == 0 else copy.copy(b)
+                m.shared = k > 0
+                m.context = True
+                m.model = mat @ local[j]
+                lin = m.model[:3, :3]
+                try:
+                    m.normal_mat = np.linalg.inv(lin).T
+                except np.linalg.LinAlgError:
+                    m.normal_mat = lin
+                c = (np.c_[b.local_corners, np.ones(8)] @ m.model.T)[:, :3]
+                m.lo, m.hi = c.min(0), c.max(0)
+                m.center = (m.lo + m.hi) * 0.5
+                self.meshes.append(m)
+        self.shadow_dirty = True
+
+    def _upload(self, nif_file, texture_request, texture_plan):
+        out = []
         if nif_file is None or nif_file.root is None:
-            return
+            return out
         root = nif_file.root
         for g in nif_file.geometries():
             if g.positions is None or g.indices is None or len(g.indices) < 3:
@@ -500,6 +530,9 @@ class Renderer:
             m.blend = bool(g.alpha is not None and g.alpha.blend)
             lo, hi = pos.min(0), pos.max(0)
             corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+            m.local_corners = corners
+            m.context = False
+            m.shared = False
             wc = (np.c_[corners, np.ones(8)] @ model.T)[:, :3]
             m.lo, m.hi = wc.min(0), wc.max(0)
             m.center = (m.lo + m.hi) * 0.5
@@ -510,8 +543,8 @@ class Renderer:
             m.pbr = bool(plan.get("pbr"))
             for p in m.textures.values():
                 texture_request(p)
-            self.meshes.append(m)
-        self.shadow_dirty = True
+            out.append(m)
+        return out
 
     def _vao(self, prog, vbo, ibo):
         names = ["in_pos", "in_nrm", "in_tan", "in_bit", "in_uv", "in_col"]
@@ -550,7 +583,7 @@ class Renderer:
     def bounds(self, solid_only=False):
         """Box of the drawn shapes; solid_only keeps to lit surfaces (glows and beams
         can reach far past the object itself)."""
-        ms = self.meshes
+        ms = [m for m in self.meshes if not getattr(m, "context", False)]
         if solid_only:
             solid = [m for m in ms if m.shape.shader is not None and m.shape.shader.kind == "lighting"
                      and not m.blend]

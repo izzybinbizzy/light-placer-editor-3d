@@ -16,7 +16,7 @@ Laminin's Light Placer Editor (`LightEditor original.py`, as he sent it 2026-12-
 
 - a **3D VIEWER** section: where the game data comes from (Auto = the MO2 instance or Data
   folder the loaded files live in; or a ModOrganizer.ini + profile; or a Data folder) and
-  **Open 3D Viewer**, which shows the selected search result, else the first result, else
+  **Open SlopSkope** (the 3D view), which shows the selected search result, else the first result, else
   the first entry of the loaded files (and the first entry of every newly loaded file);
   in the viewer Up / Down steps through the file's entries;
 - the viewer's progress and results in the editor's title bar and log (its errors too);
@@ -25,12 +25,19 @@ Laminin's Light Placer Editor (`LightEditor original.py`, as he sent it 2026-12-
   3D selects its row in the results;
 - `--lightview` starts the same program as the viewer (one exe carries both).
 
-## The viewer (lightview\)
+## SlopSkope, the 3D view (lightview\)
+
+Press **C** in SlopSkope to show the object where the game places it: every object
+placed within 2048 units of it in its cell (an interior) or worldspace, drawn and lit by
+the entry's lights; **,** and **.** step through its placements. Objects a quest turns on
+later and editor markers are left out; terrain is not drawn. The placed objects of every
+plugin are read once and kept on disk, so only the first time is slow.
 
 | file | what it does |
 |---|---|
 | `nif.py` | SSE / LE NIF reader (BSTriShape family, NiTriShape / NiTriStrips, SSE skinning through NiSkinPartition, shader / alpha properties, switch nodes); unknown blocks skipped by size |
 | `bsa.py` | BSA 104 / 105 reader (zlib / LZ4) |
+| `refs.py` | every placed object of the load order (REFR: base, position, rotation, scale, cell, worldspace), merged like the engine, for the surroundings (C) |
 | `vfs.py` | the data as the game sees it: MO2 priority (overwrite, modlist.txt, game Data), loose over archives, INI + plugin archives in load order; directory listings and archive directories cached (archive directories on disk too) |
 | `esp.py` | plugin reader: LIGH records (DATA = CommonLibSSE OBJ_LIGH, FNAM fade) and every form's model (ARMO through its armatures, RFCT through its art object); merged by load order; cached on disk per plugin |
 | `placer.py` | Light Placer 5.2's placement rules (LightData.cpp GetOrCreateNode, Manager.cpp, RE.cpp GetPointAttachNode / IsUnderInactiveSwitchNode, ConfigData.h filters) and Community Shaders' inverse-square brightness / reach (RadiusMath.h) |

@@ -13,7 +13,9 @@ import os
 import threading
 from dataclasses import dataclass, field
 
-from . import esp, nif, placer, vfs
+import numpy as np
+
+from . import esp, nif, placer, refs, vfs
 
 
 def model_key(s: str) -> str:
@@ -313,7 +315,7 @@ class World:
             except (nif.NifError, Exception) as e:     # a broken mesh must not stop the viewer
                 res = (None, origin.where, "could not read %s: %s" % (mp, e))
         with self._cache_lock:
-            if len(self.nif_cache) >= 48:                # oldest first (dicts keep insertion order)
+            if len(self.nif_cache) >= 256:               # oldest first (dicts keep insertion order)
                 self.nif_cache.pop(next(iter(self.nif_cache)))
             self.nif_cache[key] = res
         return res
@@ -331,6 +333,48 @@ class World:
             t.note = note
             t.follow_switch = self.records.has_produce(key)
         return t
+
+    def placements(self, progress=None):
+        """The placed-object index of the load order, read the first time it is asked for."""
+        with self._cache_lock:
+            pl = getattr(self, "_placements", None)
+            src = getattr(self, "_placements_src", None)
+        if pl is None or src is not self.source:
+            pl = refs.Placements(self.source, self.records, progress=progress)
+            with self._cache_lock:
+                self._placements, self._placements_src = pl, self.source
+        return pl
+
+    def surroundings(self, t: Target, which: int, radius: float, limit: int, progress=None) -> dict:
+        """What stands around placement `which` of the target in the game world, in the target's
+        own space (the target at the origin, as the viewer draws it)."""
+        pl = self.placements(progress)
+        hits = pl.find(t.form_key if t.kind == "form" else None, t.model)
+        out = {"count": len(hits), "which": 0, "groups": [], "where": "", "objects": 0}
+        if not len(hits):
+            out["where"] = "not placed anywhere in the load order"
+            return out
+        which %= len(hits)
+        out["which"] = which
+        ref = hits[which]
+        inv = np.linalg.inv(refs.ref_matrix(ref["pos"], ref["rot"], ref["scale"]))
+        near = pl.around(ref, radius, limit)
+        by_model: dict[str, list] = {}
+        for r in near:
+            bk = pl.form_key(int(r["base"]))
+            model, _rec, _note = self.records.model_for(bk) if bk else (None, None, "")
+            if not model or "marker" in model.lower():
+                continue
+            by_model.setdefault(model, []).append(inv @ refs.ref_matrix(r["pos"], r["rot"], r["scale"]))
+        n = 0
+        for model, mats in by_model.items():
+            nf, _origin, err = self.load_nif(model)
+            if nf is not None:
+                out["groups"].append((nf, mats))
+                n += len(mats)
+        out["objects"] = n
+        out["where"] = "cell %s at (%.0f, %.0f, %.0f)" % (pl.describe_cell(ref), *(float(x) for x in ref["pos"]))
+        return out
 
     def build_view(self, t: Target, ref_scale: float = 1.0, only: list | None = None) -> View:
         """`only`: limit to these groups ((path, entry, light) or (path, entry, None) for a
