@@ -22,13 +22,18 @@ import numpy as np
 
 from .vfs import cache_dir
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 FLAG_DELETED = 0x20
 FLAG_DISABLED = 0x800
 FLAG_COMPRESSED = 0x40000
 GROUP_WORLD_CHILDREN = 1
 GROUP_CELL_PERSISTENT = 8
 GROUP_CELL_TEMPORARY = 9
+
+_LAND_DT = np.dtype([("land", "<u4"), ("cell", "<u4"), ("world", "<u4"), ("flags", "<u4"),
+                     ("offset", "<f4"), ("deltas", "i1", 33 * 33)])
+_CELL_DT = np.dtype([("cell", "<u4"), ("x", "<i4"), ("y", "<i4")])
+CELL_SIZE = 4096.0          # an exterior cell is 4096 units square, its ground 33 x 33 heights
 
 _DT = np.dtype([("ref", "<u4"), ("base", "<u4"), ("cell", "<u4"), ("world", "<u4"),
                 ("pos", "<f4", 3), ("rot", "<f4", 3), ("scale", "<f4"), ("flags", "<u4")])
@@ -54,9 +59,9 @@ def _parse_refr(data: bytes):
     return base, pos, rot, scale
 
 
-def read_refs(path: str) -> tuple[list, np.ndarray]:
-    """(masters, table of every REFR in the plugin)."""
-    rows = []
+def read_refs(path: str):
+    """(masters, every REFR, every exterior CELL's grid spot, every LAND's heights) of a plugin."""
+    rows, cells, lands = [], [], []
     with open(path, "rb") as f:
         buf = f.read()
     if buf[:4] != b"TES4":
@@ -81,13 +86,17 @@ def read_refs(path: str) -> tuple[list, np.ndarray]:
         if label not in (b"CELL", b"WRLD"):
             pos += gsize
             continue
-        _walk(buf, pos + 24, pos + gsize, 0, 0, rows)
+        _walk(buf, pos + 24, pos + gsize, 0, 0, rows, cells, lands)
         pos += gsize
     table = np.array(rows, dtype=_DT) if rows else np.zeros(0, dtype=_DT)
-    return masters, table
+    ctab = np.array(cells, dtype=_CELL_DT) if cells else np.zeros(0, dtype=_CELL_DT)
+    ltab = np.zeros(len(lands), dtype=_LAND_DT)
+    for i, (fid, cell, world, flags, off, deltas) in enumerate(lands):
+        ltab[i] = (fid, cell, world, flags, off, np.frombuffer(deltas, np.int8))
+    return masters, table, ctab, ltab
 
 
-def _walk(buf, pos, end, world, cell, rows):
+def _walk(buf, pos, end, world, cell, rows, cells, lands):
     while pos + 24 <= end:
         sig = buf[pos:pos + 4]
         size = struct.unpack_from("<I", buf, pos + 4)[0]
@@ -98,12 +107,30 @@ def _walk(buf, pos, end, world, cell, rows):
                 w = glabel
             elif gtype in (GROUP_CELL_PERSISTENT, GROUP_CELL_TEMPORARY):
                 c = glabel
-            _walk(buf, pos + 24, pos + size, w, c, rows)
+            _walk(buf, pos + 24, pos + size, w, c, rows, cells, lands)
             pos += size
             continue
         flags, fid = struct.unpack_from("<II", buf, pos + 8)
         body = pos + 24
         pos = body + size
+        if sig in (b"CELL", b"LAND") and world:
+            data = buf[body:body + size]
+            if flags & FLAG_COMPRESSED:
+                try:
+                    data = zlib.decompress(data[4:])
+                except zlib.error:
+                    continue
+            if sig == b"CELL":
+                xy = _sub(data, b"XCLC", 8)
+                if xy is not None:
+                    cells.append((fid,) + struct.unpack_from("<ii", xy))
+            elif flags & FLAG_DELETED:
+                lands.append((fid, cell, world, flags, 0.0, bytes(33 * 33)))
+            else:
+                h = _sub(data, b"VHGT", 4 + 33 * 33)
+                if h is not None:
+                    lands.append((fid, cell, world, flags, struct.unpack_from("<f", h)[0], h[4:4 + 33 * 33]))
+            continue
         if sig != b"REFR":
             continue
         if flags & FLAG_DELETED:
@@ -121,6 +148,26 @@ def _walk(buf, pos, end, world, cell, rows):
         rows.append((fid, base, cell, world, p, r, s, flags))
 
 
+def _sub(data: bytes, want: bytes, need: int):
+    p, n = 0, len(data)
+    while p + 6 <= n:
+        sig = data[p:p + 4]
+        size = struct.unpack_from("<H", data, p + 4)[0]
+        if sig == want and size >= need:
+            return data[p + 6:p + 6 + size]
+        p += 6 + size
+    return None
+
+
+def heights(offset: float, deltas: np.ndarray) -> np.ndarray:
+    """A LAND's 33 x 33 ground heights in game units (row = y, column = x): VHGT's offset, then
+    each row's first delta adds to the running start and the rest add along the row, all x 8."""
+    d = deltas.reshape(33, 33).astype(np.float64)
+    starts = offset + np.cumsum(d[:, 0])
+    rows = starts[:, None] + np.cumsum(np.c_[np.zeros(33), d[:, 1:]], axis=1)
+    return rows * 8.0
+
+
 def _cached(path: str):
     st = os.stat(path)
     key = hashlib.sha1(("%s|%d|%d|%d" % (os.path.abspath(path).lower(), st.st_size, st.st_mtime_ns,
@@ -131,17 +178,17 @@ def _cached(path: str):
     if os.path.isfile(f):
         try:
             z = np.load(f, allow_pickle=False)
-            return [str(x) for x in z["masters"]], z["table"]
+            return [str(x) for x in z["masters"]], z["table"], z["cells"], z["lands"]
         except (OSError, ValueError, KeyError):
             pass
-    masters, table = read_refs(path)
+    masters, table, cells, lands = read_refs(path)
     tmp = f + ".tmp.npz"
     try:
-        np.savez(tmp, masters=np.array(masters, dtype=str), table=table)
+        np.savez(tmp, masters=np.array(masters, dtype=str), table=table, cells=cells, lands=lands)
         os.replace(tmp, f)
     except OSError:
         pass
-    return masters, table
+    return masters, table, cells, lands
 
 
 class Placements:
@@ -151,7 +198,7 @@ class Placements:
         order = [p.lower() for p in source.plugins]
         self.order = order
         self.index = {p: i for i, p in enumerate(order)}
-        parts = []
+        parts, cparts, lparts = [], [], []
         total = len(source.plugins)
         for i, name in enumerate(source.plugins):
             if progress and (i % 10 == 0 or i == total - 1):
@@ -160,10 +207,8 @@ class Placements:
             if not path:
                 continue
             try:
-                masters, t = _cached(path)
+                masters, t, ct, lt = _cached(path)
             except (OSError, ValueError, struct.error):
-                continue
-            if not len(t):
                 continue
             own = self.index[name.lower()]
             mi = np.array([self.index.get(m.lower(), -1) for m in masters] + [own], np.int64)
@@ -182,7 +227,18 @@ class Placements:
             g["world"] = np.where(t["world"] == 0, -1, glob(t["world"]))
             g["pos"], g["rot"], g["scale"], g["flags"] = t["pos"], t["rot"], t["scale"], t["flags"]
             g["order"] = own
-            parts.append(g)
+            if len(g):
+                parts.append(g)
+            if len(ct):
+                c = np.zeros(len(ct), dtype=[("cell", "<i8"), ("x", "<i4"), ("y", "<i4")])
+                c["cell"], c["x"], c["y"] = glob(ct["cell"]), ct["x"], ct["y"]
+                cparts.append(c)
+            if len(lt):
+                lg = np.zeros(len(lt), dtype=[("land", "<i8"), ("cell", "<i8"), ("world", "<i8"), ("flags", "<u4"),
+                                              ("offset", "<f4"), ("deltas", "i1", 33 * 33)])
+                lg["land"], lg["cell"], lg["world"] = glob(lt["land"]), glob(lt["cell"]), glob(lt["world"])
+                lg["flags"], lg["offset"], lg["deltas"] = lt["flags"], lt["offset"], lt["deltas"]
+                lparts.append(lg)
         if parts:
             allr = np.concatenate(parts)
             # the last plugin in the load order wins each reference
@@ -195,6 +251,21 @@ class Placements:
             allr = np.zeros(0)
         self.refs = allr
         self.records = records
+        # the ground: each exterior cell's grid spot (last plugin wins), each LAND's heights
+        self.cell_xy = {}
+        for c in cparts:
+            for cell, x, y in zip(c["cell"].tolist(), c["x"].tolist(), c["y"].tolist()):
+                self.cell_xy[cell] = (x, y)
+        self.ground = {}            # (world, x, y) -> 33 x 33 heights
+        if lparts:
+            la = np.concatenate(lparts)[::-1]
+            _u, first = np.unique(la["land"], return_index=True)
+            for row in la[first]:
+                if row["flags"] & FLAG_DELETED:
+                    continue
+                xy = self.cell_xy.get(int(row["cell"]))
+                if xy is not None:
+                    self.ground[(int(row["world"]), xy[0], xy[1])] = (float(row["offset"]), row["deltas"].copy())
 
     def form_int(self, key) -> int | None:
         i = self.index.get(key[0])
@@ -252,6 +323,47 @@ class Placements:
             wname = (wrec or {}).get("edid") or "worldspace"
             return "%s, %s" % (wname, name)
         return name
+
+
+def ground_mesh(placements, ref, radius: float):
+    """The ground around a reference in an exterior: (positions, normals, triangle indices) in
+    world units, or None in an interior or where no LAND covers it."""
+    w = int(ref["world"])
+    if w < 0:
+        return None
+    px, py = float(ref["pos"][0]), float(ref["pos"][1])
+    x0, x1 = int(np.floor((px - radius) / CELL_SIZE)), int(np.floor((px + radius) / CELL_SIZE))
+    y0, y1 = int(np.floor((py - radius) / CELL_SIZE)), int(np.floor((py + radius) / CELL_SIZE))
+    pos, idx = [], []
+    step = CELL_SIZE / 32.0
+    gx, gy = np.meshgrid(np.arange(33) * step, np.arange(33) * step)
+    quad = []
+    for j in range(32):
+        for i in range(32):
+            a = j * 33 + i
+            quad += [a, a + 1, a + 34, a, a + 34, a + 33]
+    quad = np.array(quad, np.uint32)
+    for cx in range(x0, x1 + 1):
+        for cy in range(y0, y1 + 1):
+            g = placements.ground.get((w, cx, cy))
+            if g is None:
+                continue
+            h = heights(*g)
+            p = np.c_[(gx + cx * CELL_SIZE).ravel(), (gy + cy * CELL_SIZE).ravel(), h.ravel()]
+            idx.append(quad + sum(len(q) for q in pos))
+            pos.append(p)
+    if not pos:
+        return None
+    P = np.vstack(pos)
+    I = np.concatenate(idx)
+    tri = I.reshape(-1, 3)
+    fn = np.cross(P[tri[:, 1]] - P[tri[:, 0]], P[tri[:, 2]] - P[tri[:, 0]])
+    N = np.zeros_like(P)
+    for k in range(3):
+        np.add.at(N, tri[:, k], fn)
+    ln = np.linalg.norm(N, axis=1, keepdims=True)
+    ln[ln == 0] = 1
+    return P, N / ln, I
 
 
 def _norm_model(m: str) -> str:

@@ -30,7 +30,8 @@ Laminin's Light Placer Editor (`LightEditor original.py`, as he sent it 2026-12-
 Press **C** in SlopSkope to show the object where the game places it: every object
 placed within 2048 units of it in its cell (an interior) or worldspace, drawn and lit by
 the entry's lights; **,** and **.** step through its placements. Objects a quest turns on
-later and editor markers are left out; terrain is not drawn. The placed objects of every
+later and editor markers are left out. Outdoors the ground is drawn from the game's
+land heights (one earth tone: the land's own textures are not read). The placed objects of every
 plugin are read once and kept on disk, so only the first time is slow.
 
 | file | what it does |

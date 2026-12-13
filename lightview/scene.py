@@ -350,7 +350,7 @@ class World:
         own space (the target at the origin, as the viewer draws it)."""
         pl = self.placements(progress)
         hits = pl.find(t.form_key if t.kind == "form" else None, t.model)
-        out = {"count": len(hits), "which": 0, "groups": [], "where": "", "objects": 0}
+        out = {"count": len(hits), "which": 0, "groups": [], "where": "", "objects": 0, "ground": None}
         if not len(hits):
             out["where"] = "not placed anywhere in the load order"
             return out
@@ -373,6 +373,9 @@ class World:
                 out["groups"].append((nf, mats))
                 n += len(mats)
         out["objects"] = n
+        g = refs.ground_mesh(pl, ref, radius)
+        if g is not None:
+            out["ground"] = (g[0], g[1], g[2], inv)
         out["where"] = "cell %s at (%.0f, %.0f, %.0f)" % (pl.describe_cell(ref), *(float(x) for x in ref["pos"]))
         return out
 

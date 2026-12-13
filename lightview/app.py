@@ -317,6 +317,8 @@ class Viewer:
             self.opts["world_which"] = ctx["which"]
             for nf, mats in ctx["groups"]:
                 self.rend.add_instances(nf, mats, self._texture_request, self.world.texture_plan)
+            if ctx.get("ground") is not None:
+                self.rend.add_ground(*ctx["ground"])
         if len(self.rend.textures) > 160:            # keep video memory in check over a long session
             self.rend.drop_textures({p.lower() for m in self.rend.meshes for p in m.textures.values()})
         center, radius, lo, hi = self.rend.bounds(solid_only=True)

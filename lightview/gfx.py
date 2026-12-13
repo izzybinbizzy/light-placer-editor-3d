@@ -474,6 +474,45 @@ class Renderer:
                 self.meshes.append(m)
         self.shadow_dirty = True
 
+    def add_ground(self, pos, nrm, idx, matrix):
+        """The game's terrain around the object: an untextured lit surface (context, casts shadows)."""
+        n = len(pos)
+        uv = np.zeros((n, 2))
+        tan, bit = compute_tangents(pos, nrm, None, idx)
+        col = np.ones((n, 4), np.float32)
+        data = np.hstack([pos, nrm, tan, bit, uv, col]).astype("f4")
+        m = Mesh()
+        m.name = "ground"
+        m.vbo = self.ctx.buffer(data.tobytes())
+        m.ibo = self.ctx.buffer(np.ascontiguousarray(idx, np.uint32).tobytes())
+        m.vao = self._vao(self.mesh_prog, m.vbo, m.ibo)
+        m.shadow_vao = self.ctx.vertex_array(self.shadow_prog, [(m.vbo, "3f 60x", "in_pos")],
+                                             index_buffer=m.ibo, index_element_size=4)
+        m.count = len(idx)
+        m.model = matrix
+        try:
+            m.normal_mat = np.linalg.inv(matrix[:3, :3]).T
+        except np.linalg.LinAlgError:
+            m.normal_mat = matrix[:3, :3]
+        m.shape = _GroundShape()
+        m.alpha = None
+        m.blend = False
+        lo, hi = pos.min(0), pos.max(0)
+        m.local_corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+        c = (np.c_[m.local_corners, np.ones(8)] @ matrix.T)[:, :3]
+        m.lo, m.hi = c.min(0), c.max(0)
+        m.center = (m.lo + m.hi) * 0.5
+        m.double_sided = True
+        if "__ground__" not in self.textures:      # an earth tone: the land's own textures are not read
+            self.upload_texture("__ground__", np.array([[[96, 88, 74, 255]]], np.uint8))
+        m.textures = {"diffuse": "__ground__"}
+        m.emissive_override = None
+        m.pbr = False
+        m.context = True
+        m.shared = False
+        self.meshes.append(m)
+        self.shadow_dirty = True
+
     def _upload(self, nif_file, texture_request, texture_plan):
         out = []
         if nif_file is None or nif_file.root is None:
@@ -839,6 +878,13 @@ class Renderer:
             self._set(p, "u_use_falloff", 0)
             self._set(p, "u_greyscale", 0)
         m.vao.render(moderngl.TRIANGLES, vertices=m.count)
+
+
+class _GroundShape:
+    """What the draw code reads off a NIF shape, for the terrain (no shader: plain lit surface)."""
+    shader = None
+    colors = None
+    name = "ground"
 
 
 def _hidden(o):
