@@ -32,12 +32,22 @@ Laminin's Light Placer Editor (`LightEditor original.py`, as he sent it 2026-12-
 
 ## The viewer (lightview\)
 
-Press **C** in the viewer to show the object where the game places it: every object
-placed within 2048 units of it in its cell (an interior) or worldspace, drawn and lit by
-the entry's lights; **,** and **.** step through its placements. Objects a quest turns on
-later and editor markers are left out. Outdoors the ground is drawn from the game's
-land heights (one earth tone: the land's own textures are not read). The placed objects of every
-plugin are read once and kept on disk, so only the first time is slow.
+The viewer opens with the surroundings on (**C** switches them off and on): the object where
+the game places it, with every object placed within 2048 units of it in its cell (an interior)
+or worldspace, drawn and lit by the entry's lights; **,** and **.** step through its placements.
+A placement the light's whiteList names (the reference, its cell or its worldspace) is shown
+first, and the screen says whether the place shown gets the light in game. Objects a quest
+turns on later and editor markers are left out, unless the object itself is one of them: then
+it is shown with the set it is turned on with. Outdoors the ground is drawn from the game's land
+heights, painted with its own land textures and vertex colors. The placed objects of the whole
+load order are kept on disk as one file per load order, so only the first time is slow.
+
+Mouse: left drag orbits, a click selects a light (Esc clears it), a double-click zooms in on the
+spot under the cursor; middle drag pans and a middle click centres the view on the spot; right
+drag pans and a right click opens a menu of the view's switches (each with its key); Alt or
+Ctrl + right drag zooms, the wheel zooms; the back / forward mouse buttons step the file's
+entries. Closing the viewer beside the editor only hides it; it starts hidden as soon as files
+are loaded, so Open 3D Viewer shows the scene at once.
 
 | file | what it does |
 |---|---|
@@ -52,9 +62,10 @@ plugin are read once and kept on disk, so only the first time is slow.
 | `hud.py`, `app.py` | the window, camera, input, text overlay, the pipe to the editor |
 | `link.py` | the editor's side of the pipe |
 
-Caches: `%LOCALAPPDATA%\LightPlacerViewer\` (plugin index, archive index, `viewer log.txt`).
+Caches: `%LOCALAPPDATA%\LightPlacerViewer\` on Windows, `~/.cache/LightPlacerViewer/` on Linux
+(plugin index, archive index, placed objects, `viewer log.txt`).
 
 Not simulated (named on screen where they apply): conditions, keyframe controllers, external
-emittance, whiteList / blackList per placed object (a whiteList whose plugins are all missing
-is shown as dropped), particles, billboard turning, True PBR shading (PBR textures are shown),
+emittance, whiteList / blackList forms other than a reference, cell or worldspace (a whiteList
+whose plugins are all missing is shown as dropped), particles, billboard turning, True PBR shading (PBR textures are shown),
 hemi / spot shadow shapes (drawn as omni).
