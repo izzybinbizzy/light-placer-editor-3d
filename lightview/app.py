@@ -100,7 +100,8 @@ class Viewer:
         self.settings = {}
         self.cmd_q: queue.Queue = queue.Queue()
         self.result_q: queue.Queue = queue.Queue()
-        self.tex_pool = ThreadPoolExecutor(max_workers=4)
+        # textures decode on every core but one (Pillow and numpy release the GIL while decoding)
+        self.tex_pool = ThreadPoolExecutor(max_workers=max(2, min(8, (os.cpu_count() or 4) - 1)))
         self.tex_pending: set = set()
         self.tex_failed: dict = {}
         self.worker = threading.Thread(target=self._worker, daemon=True)
@@ -187,6 +188,7 @@ class Viewer:
         self._progress("Data: %s - %d plugins, %d mod folders" % (src.label, len(src.plugins), len(src.loose_roots)))
         self.world.set_source(src, progress=self._progress)
         threading.Thread(target=src.preload_archives, daemon=True).start()
+        self.world.warm_placements()
         r = self.world.records
         msg = "Load order read: %d records from %d plugins" % (len(r.records), len(src.plugins))
         if r.missing:
@@ -859,8 +861,11 @@ class Viewer:
     def handle_ipc(self, msg):
         cmd = msg.get("cmd")
         if cmd == "dataset":
-            self.world.dataset.set_all(msg.get("files") or {})
+            files = msg.get("files") or {}
+            self.world.dataset.set_all(files)
             self.refresh()
+            if files and not self.request:       # a warm start: read the load order before it is shown
+                self.ensure_source(next(iter(files)))
         elif cmd == "file":
             self.world.dataset.set_file(msg.get("path"), msg.get("data"))
             if self.request and (msg.get("path") == self.request[0] or self.show_all):
@@ -929,7 +934,14 @@ class Viewer:
     def run(self, ipc_q: queue.Queue | None = None):
         g = self.glfw
         _emit({"event": "ready"})
-        while self.running and not g.window_should_close(self.win):
+        while self.running:
+            if g.window_should_close(self.win):
+                if ipc_q is None:
+                    break
+                # beside the editor, closing only hides: Open 3D Viewer brings it back at once
+                g.set_window_should_close(self.win, False)
+                g.hide_window(self.win)
+                _emit({"event": "hidden"})
             if self.dirty:
                 g.poll_events()
             else:
@@ -1015,6 +1027,8 @@ def main(argv=None):
     ap.add_argument("--solo", action="store_true")
     ap.add_argument("--select", type=int)
     ap.add_argument("--ipc", action="store_true", help="take commands on stdin (from the editor)")
+    ap.add_argument("--start-hidden", action="store_true",
+                    help="start with the window hidden (the editor's warm start); shown on raise / show")
     ap.add_argument("--opt", action="append", default=[], help="view option key=value (picture tests)")
     args, _rest = ap.parse_known_args(argv)
     # a windowed (packed) program has no sys.stderr: send errors to the pipe the editor
@@ -1030,7 +1044,7 @@ def main(argv=None):
                 pass
 
     shot = bool(args.shot)
-    hidden = shot or os.environ.get("LIGHTVIEW_HIDDEN") == "1"
+    hidden = shot or args.start_hidden or os.environ.get("LIGHTVIEW_HIDDEN") == "1"
     global _OUT
     if args.ipc:
         try:

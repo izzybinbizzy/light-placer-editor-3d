@@ -354,16 +354,31 @@ class World:
             t.follow_switch = self.records.has_produce(key)
         return t
 
+    _placements_lock = threading.Lock()
+
     def placements(self, progress=None):
-        """The placed-object index of the load order, read the first time it is asked for."""
-        with self._cache_lock:
+        """The placed-object index of the load order, built once: a second caller (the background
+        warm-up and a build) waits for the first instead of reading it twice."""
+        with self._placements_lock:
             pl = getattr(self, "_placements", None)
-            src = getattr(self, "_placements_src", None)
-        if pl is None or src is not self.source:
-            pl = refs.Placements(self.source, self.records, progress=progress)
-            with self._cache_lock:
+            if pl is None or getattr(self, "_placements_src", None) is not self.source:
+                pl = refs.Placements(self.source, self.records, progress=progress)
                 self._placements, self._placements_src = pl, self.source
-        return pl
+            return pl
+
+    def warm_placements(self):
+        """Read the placed objects in the background once the load order is in, so pressing C
+        later finds them ready."""
+        src = self.source
+
+        def job():
+            try:
+                if self.source is src:
+                    self.placements()
+            except Exception:           # a warm-up failure is retried when C asks for it
+                pass
+
+        threading.Thread(target=job, daemon=True, name="placements warm-up").start()
 
     LAND_TILES = 3              # a landscape texture repeats 3 times across a quarter cell
     LAND_PIXELS = 256           # each quarter cell is painted 256 pixels square

@@ -261,6 +261,20 @@ def _drop_old_caches():
                     pass
 
 
+def _order_stamp(order: list, paths: list) -> str:
+    """The load order and every plugin's size and time, folded into one key: any change - a plugin
+    added, removed, moved or edited - and the merged file is rebuilt."""
+    crc = zlib.crc32(("%d|" % CACHE_VERSION).encode("utf-8"))
+    for name, path in zip(order, paths):
+        try:
+            st = os.stat(path) if path else None
+        except OSError:
+            st = None
+        part = "%s|%s|%d|%d\n" % (name, (path or "").lower(), st.st_size if st else -1, st.st_mtime_ns if st else -1)
+        crc = zlib.crc32(part.encode("utf-8"), crc)
+    return "%08x-%d" % (crc, len(order))
+
+
 def _cache_name(path: str) -> str:
     """One cache file per plugin path: its name readable, its full path folded in by CRC."""
     full = os.path.abspath(path).lower()
@@ -302,6 +316,12 @@ class Placements:
         self.order = order
         self.index = {p: i for i, p in enumerate(order)}
         self.records = records
+        self._by_model = None
+        # the whole load order merged, in ONE file: one read instead of one per plugin
+        paths = [source.plugin_path(name) for name in source.plugins]
+        stamp = _order_stamp(order, paths)
+        if self._load_merged(stamp):
+            return
         self.masters, self.paths = {}, {}
         parts, cparts, lparts, wparts = [], [], [], []
         total = len(source.plugins)
@@ -386,7 +406,73 @@ class Placements:
                 if xy is not None:
                     self.ground[(int(row["world"]), xy[0], xy[1])] = (int(row["order"]), int(row["at"]))
                     self.worlds_with_land.add(int(row["world"]))
-        self._by_model = None
+        self._save_merged(stamp)
+
+    _MERGED_NAME = "load order merged.npz"
+
+    def _merged_path(self) -> str:
+        return os.path.join(_cache_folder(), self._MERGED_NAME)
+
+    def _save_merged(self, stamp: str):
+        """Every merged table into one file, read back whole by the next start of the same load order."""
+        g_keys = list(self.ground.keys())
+        g_vals = [self.ground[k] for k in g_keys]
+        w_keys = list(self.worlds.keys())
+        c_keys = list(self.cell_xy.keys())
+        n_keys = list(self.cell_name.keys())
+        order_ids = sorted(self.paths)
+        tables = {
+            "stamp": np.array([stamp]),
+            "refs": self.refs,
+            "ground_keys": np.array(g_keys, np.int64).reshape(-1, 3),
+            "ground_vals": np.array(g_vals, np.int64).reshape(-1, 2),
+            "worlds_keys": np.array(w_keys, np.int64),
+            "worlds_parent": np.array([self.worlds[k][0] for k in w_keys], np.int64),
+            "worlds_flags": np.array([self.worlds[k][1] for k in w_keys], np.int64),
+            "worlds_names": np.array([self.worlds[k][2] for k in w_keys], dtype=str),
+            "cell_keys": np.array(c_keys, np.int64),
+            "cell_xy": np.array([self.cell_xy[k] for k in c_keys], np.int64).reshape(-1, 2),
+            "name_keys": np.array(n_keys, np.int64),
+            "name_vals": np.array([self.cell_name[k] for k in n_keys], dtype=str),
+            "land_worlds": np.array(sorted(self.worlds_with_land), np.int64),
+            "plugin_ids": np.array(order_ids, np.int64),
+            "plugin_paths": np.array([self.paths[i] for i in order_ids], dtype=str),
+            "plugin_masters": np.array(["\n".join(self.masters.get(i, [])) for i in order_ids], dtype=str),
+        }
+        f = self._merged_path()
+        tmp = f[:-4] + " tmp.npz"
+        try:
+            np.savez(tmp, **tables)
+            os.replace(tmp, f)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    def _load_merged(self, stamp: str) -> bool:
+        f = self._merged_path()
+        if not os.path.isfile(f):
+            return False
+        try:
+            with np.load(f, allow_pickle=False) as z:
+                if str(z["stamp"][0]) != stamp:
+                    return False
+                self.refs = z["refs"]
+                self.ground = {(int(a), int(b), int(c)): (int(o), int(at))
+                               for (a, b, c), (o, at) in zip(z["ground_keys"].tolist(), z["ground_vals"].tolist())}
+                self.worlds = {int(k): (int(p), int(fl), str(nm)) for k, p, fl, nm in zip(
+                    z["worlds_keys"].tolist(), z["worlds_parent"].tolist(), z["worlds_flags"].tolist(),
+                    z["worlds_names"].tolist())}
+                self.cell_xy = {int(k): (int(x), int(y)) for k, (x, y) in zip(z["cell_keys"].tolist(), z["cell_xy"].tolist())}
+                self.cell_name = dict(zip(z["name_keys"].tolist(), z["name_vals"].tolist()))
+                self.worlds_with_land = set(z["land_worlds"].tolist())
+                ids = z["plugin_ids"].tolist()
+                self.paths = dict(zip(ids, z["plugin_paths"].tolist()))
+                self.masters = {i: (m.split("\n") if m else []) for i, m in zip(ids, z["plugin_masters"].tolist())}
+            return True
+        except (OSError, ValueError, KeyError):
+            return False
 
     def form_int(self, key) -> int | None:
         i = self.index.get(key[0])

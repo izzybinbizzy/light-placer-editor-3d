@@ -348,6 +348,14 @@ def show_window(win):
     user32.ShowWindow(win.hwnd, SW_SHOW)
 
 
+def hide_window(win):
+    user32.ShowWindow(win.hwnd, 0)       # SW_HIDE
+
+
+def set_window_should_close(win, value):
+    win.should_close = bool(value)
+
+
 def focus_window(win):
     """Restored and shown only - never pulled to the front."""
     user32.ShowWindow(win.hwnd, SW_SHOW)

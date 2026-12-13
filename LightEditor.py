@@ -1707,6 +1707,7 @@ class LightPlacerApp(ctk.CTk):
     def _open_viewer(self):
         if not self._viewer.start():
             return
+        self._viewer.opened = True
         pick = self._first_entry_to_show()
         if pick is None:
             self._log("INFO", "3D viewer opened. Load a Light Placer file or folder to see its lights.")
@@ -1729,6 +1730,8 @@ class LightPlacerApp(ctk.CTk):
             if win is not None and win.winfo_exists():
                 win.select_match(msg.get("path"), msg.get("entry"), msg.get("light"))
         elif ev == "status":
+            if not self._viewer.opened:
+                return                     # a warm start reads quietly until the viewer is opened
             # the viewer's progress in the title bar; results and problems in the log
             text = str(msg.get("text", ""))
             if not self._busy:
@@ -1741,11 +1744,18 @@ class LightPlacerApp(ctk.CTk):
                 self._log("ERROR", "3D viewer: " + text)
             elif text.startswith("Load order read"):
                 self._log("INFO", "3D viewer: " + text)
+        elif ev == "hidden":
+            self._viewer.opened = False
+            if not self._busy:
+                self._set_status("")
         elif ev == "ready":
-            self._log("INFO", "3D viewer opened.")
+            if self._viewer.opened:
+                self._log("INFO", "3D viewer opened.")
         elif ev == "error":
             self._log("ERROR", msg.get("text", "3D viewer error"))
         elif ev == "closed":
+            was_open = self._viewer.opened
+            self._viewer.opened = False
             self._viewer_last = None
             if not self._busy:
                 self._set_status("")
@@ -1756,7 +1766,8 @@ class LightPlacerApp(ctk.CTk):
                     tail = f.read().decode("utf-8", "replace")[-600:].strip()
             except OSError:
                 pass
-            self._log("WARN", "3D viewer closed." + (" Its last words: " + tail if tail else ""))
+            if was_open or tail:
+                self._log("WARN", "3D viewer closed." + (" Its last words: " + tail if tail else ""))
 
     # -- Logging ------------------------------------------------------------
 
@@ -1955,8 +1966,10 @@ class LightPlacerApp(ctk.CTk):
             self._file_count_label.configure(
                 text=label, text_color=TEXT_WARN if errors else TEXT_OK)
             self._log("INFO", f'Loaded target: "{path}"  ({n} JSON file{"s" if n != 1 else ""})')
+        if not self._viewer.running():     # warm start: the viewer reads the load order now, hidden
+            self._viewer.start(hidden=True)
         self._viewer.send_dataset()        # the 3D viewer sees what was just loaded
-        if self._viewer.running():         # ... and shows its first entry
+        if self._viewer.running() and self._viewer.opened:   # ... and shows its first entry
             pick = self._first_entry_to_show()
             if pick is not None:
                 self._view_in_3d(*pick)

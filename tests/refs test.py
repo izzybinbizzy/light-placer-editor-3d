@@ -141,12 +141,22 @@ def main():
     p = m @ np.array([1.0, 0, 0, 1])
     check(np.allclose(p[:3], [100, 198, 10]), "placement: +90 degrees about Z turns +x to -y, scale 2 (%s)" % p[:3])
 
-    cache = [f for f in os.listdir(os.path.join(TMP, "LightPlacerViewer", "refs v%d" % refs.CACHE_VERSION))]
-    check(len(cache) == 2, "cache: one file per plugin (%d)" % len(cache))
-    t0 = time.time()
+    folder = os.path.join(TMP, "LightPlacerViewer", "refs v%d" % refs.CACHE_VERSION)
+    merged = refs.Placements._MERGED_NAME
+    cache = [f for f in os.listdir(folder) if f != merged]
+    check(len(cache) == 2 and os.path.isfile(os.path.join(folder, merged)),
+          "cache: one file per plugin (%d) and the merged load order" % len(cache))
+    again = refs.Placements(Source, Records)
+    check(len(os.listdir(folder)) == 3 and sorted(again.refs["key"].tolist()) == sorted(pl.refs["key"].tolist())
+          and again.ground == pl.ground and again.cell_name == pl.cell_name and again.worlds == pl.worlds
+          and again.paths == pl.paths and again.masters == pl.masters,
+          "cache: the merged file read back equal, no new files")
+    patch = os.path.join(d, "Patch.esp")
+    st = os.stat(patch)
+    os.utime(patch, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000_000))
     refs.Placements(Source, Records)
-    check(len(os.listdir(os.path.join(TMP, "LightPlacerViewer", "refs v%d" % refs.CACHE_VERSION))) == 2,
-          "cache: read again without new files (%.2f s)" % (time.time() - t0))
+    check(len([f for f in os.listdir(folder) if f != merged]) == 2,
+          "cache: an edited plugin rebuilds its own file and the merged one, nothing piles up")
 
     broken = os.path.join(d, "Broken.esp")
     write(broken, tes4([]) + b"GRUP" + struct.pack("<I", 0) + b"CELL" + b"\x00" * 12 + b"\x00" * 64)

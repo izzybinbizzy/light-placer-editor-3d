@@ -49,20 +49,24 @@ class ViewerLink:
         self.poll_job = None
         self.can_flush = lambda: True
         self.last_command = None
+        self.opened = False              # False while only warm-started (window hidden)
 
     # -- process -----------------------------------------------------------------
 
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
-    def start(self) -> bool:
+    def start(self, hidden: bool = False) -> bool:
+        """hidden: a warm start - the viewer reads the load order with its window hidden, so the
+        first Open 3D Viewer shows the scene at once."""
         if self.running():
             return True
         try:
             err = open(log_path(), "a", encoding="utf-8")
             self.log_start = err.tell()
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            self.last_command = viewer_command()
+            self.last_command = viewer_command() + (["--start-hidden"] if hidden else [])
+            self.opened = not hidden
             env = dict(os.environ)
             # a packed (PyInstaller) program starting itself must start as a new program,
             # not as a second copy tied to this one's unpacked files
@@ -159,6 +163,7 @@ class ViewerLink:
     def show(self, path, entry, light):
         if not self.start():
             return
+        self.opened = True
         if self.pending:
             self._flush()
         self.send({"cmd": "show", "path": str(path), "entry": int(entry),
