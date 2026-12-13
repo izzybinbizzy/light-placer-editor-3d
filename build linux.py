@@ -24,6 +24,8 @@ args = [
     "--hidden-import", "lightview.app",
     "--hidden-import", "lightview.link",
     "--hidden-import", "lightview.textft",
+    "--hidden-import", "PIL.PngImagePlugin",
+    "--hidden-import", "PIL.DdsImagePlugin",
     "--add-data", os.path.join(FONTS, "DejaVuSans.ttf") + os.pathsep + "fonts",
     "--add-data", os.path.join(FONTS, "DejaVuSans-Bold.ttf") + os.pathsep + "fonts",
 ]
