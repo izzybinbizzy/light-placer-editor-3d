@@ -11,6 +11,50 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FONTS = os.path.join(HERE, "lightview", "fonts")
+FONT_FILES = ["DejaVuSans.ttf", "DejaVuSans-Bold.ttf"]
+FONT_DIRS = ["/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/TTF", "/usr/share/fonts/dejavu",
+             "/usr/share/fonts/dejavu-sans-fonts", "/usr/share/fonts/truetype", "/usr/local/share/fonts",
+             os.path.expanduser("~/.local/share/fonts"), os.path.expanduser("~/.fonts")]
+
+
+def system_font(name):
+    """A DejaVu font file installed on this system: the usual folders, then fc-match."""
+    for d in FONT_DIRS:
+        f = os.path.join(d, name)
+        if os.path.isfile(f):
+            return f
+    try:
+        out = subprocess.run(["fc-match", "-f", "%{file}", os.path.splitext(name)[0]],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+        if os.path.basename(out) == name and os.path.isfile(out):
+            return out
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def ensure_fonts():
+    """The viewer's overlay text needs DejaVu Sans packed in; it is copied from the system."""
+    import shutil
+    os.makedirs(FONTS, exist_ok=True)
+    missing = []
+    for name in FONT_FILES:
+        dst = os.path.join(FONTS, name)
+        if os.path.isfile(dst):
+            continue
+        src = system_font(name)
+        if src:
+            shutil.copyfile(src, dst)
+            print("font: %s from %s" % (name, src))
+        else:
+            missing.append(name)
+    if missing:
+        sys.exit("DejaVu Sans not found (%s). Install the DejaVu fonts package "
+                 "(Debian / Ubuntu: fonts-dejavu-core, Arch: ttf-dejavu, Fedora: dejavu-sans-fonts) "
+                 "and run the build again." % ", ".join(missing))
+
+
+ensure_fonts()
 args = [
     sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed", "--strip",
     "--name", "Light Placer Editor 3D",
