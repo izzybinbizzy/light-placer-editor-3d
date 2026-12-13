@@ -6,7 +6,10 @@ Laminin's Light Placer Editor (`LightEditor original.py`, as he sent it 2026-12-
 ## Run it
 
 - The program: `dist\Light Placer Editor 3D.exe` (one file; built by `build exe.py`).
-- From source: `venv\Scripts\pythonw.exe LightEditor.py`.
+- From source: `pip install -r requirements.txt`, then `python LightEditor.py`.
+- Linux: `pip install -r requirements.txt`, then `python "build linux.py"` (it takes the DejaVu
+  fonts from the system) gives `dist/Light Placer Editor 3D`; Tkinter is the system package
+  (python3-tk / tk / python3-tkinter).
 - The viewer on its own (picture tests): `venv\Scripts\python.exe viewer.py --json <file> --entry N [--shot out.png]`.
 
 ## What was added to the editor (LightEditor.py)

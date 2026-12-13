@@ -15,7 +15,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y tk-dev python3-tk xvfb libgl1-mesa-dri libegl1 libglx-mesa0 fonts-dejavu-core libxcursor1 libxinerama1 libxrandr2 libxi6 libxkbcommon0
       - name: Python packages
-        run: pip install moderngl numpy Pillow lz4 customtkinter glfw pyinstaller
+        run: pip install -r requirements.txt
       - name: Build
         run: python "build linux.py"
       - name: Size

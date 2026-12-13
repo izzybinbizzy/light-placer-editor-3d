@@ -1,0 +1,11 @@
+# Light Placer Editor 3D - everything pip needs to run it from source and build it.
+# pip install -r requirements.txt
+# Tkinter comes with Python on Windows; on Linux it is the system package
+# (Debian / Ubuntu: python3-tk, Arch: tk, Fedora: python3-tkinter).
+customtkinter>=5.2
+Pillow>=10.0
+numpy>=1.26
+moderngl>=5.10
+lz4>=4.3
+glfw>=2.7; sys_platform != "win32"
+pyinstaller>=6.0
