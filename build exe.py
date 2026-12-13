@@ -31,7 +31,7 @@ EXCLUDE = [
     "PIL._avif", "PIL.AvifImagePlugin", "PIL._webp", "PIL.WebPImagePlugin",
     "PIL._imagingcms", "PIL.ImageCms", "PIL.ImageQt",
     "numpy.random", "numpy.fft", "numpy.polynomial", "numpy.testing", "numpy.typing",
-    "numpy.f2py", "numpy.ma", "numpy.matrixlib.tests",
+    "numpy.f2py", "numpy.matrixlib.tests",     # numpy.ma stays: np.unique / np.isin import it
     "ssl", "_ssl", "_hashlib", "http", "email", "xmlrpc",
     "unittest", "doctest", "pdb", "pydoc", "pydoc_data", "asyncio", "multiprocessing", "sqlite3",
     # compressors shutil only offers if present, decimal, XML, unicode tables, numpy's tests
