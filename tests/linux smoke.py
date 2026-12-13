@@ -43,8 +43,11 @@ threading.Thread(target=reader, daemon=True).start()
 
 
 def send(obj):
-    p.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
-    p.stdin.flush()
+    try:
+        p.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+        p.stdin.flush()
+    except OSError:
+        pass
 
 
 def wait_for(pred, sec):
@@ -84,5 +87,10 @@ try:
     p.wait(15)
 except subprocess.TimeoutExpired:
     p.kill()
+if p.poll() is not None:
+    print("viewer stderr:", p.stderr.read().decode("utf-8", "replace")[-3000:])
+logf = os.path.join(os.path.expanduser("~"), "LightPlacerViewer", "viewer log.txt")
+if os.path.isfile(logf):
+    print("viewer log:", open(logf, encoding="utf-8", errors="replace").read()[-3000:])
 print("FAIL:\n  " + "\n  ".join(fails) if fails else "PASS")
 sys.exit(1 if fails else 0)
