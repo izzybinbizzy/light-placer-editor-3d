@@ -371,6 +371,24 @@ def search_entries(data: list, query: str,
     return results
 
 
+def browse_entries(index: list) -> list[dict]:
+    """Every light of a file, nothing typed: each row is named by its entry's first formID or
+    model (an entry with neither still shows, named "(none)")."""
+    out = []
+    for ei, entry, ids, lights in index:
+        key, val = (ids[0][0], ids[0][1]) if ids else ("", None)
+        for li, lights_entry, *_rest in lights:
+            out.append({
+                "entry_index":   ei,
+                "lights_index":  li,
+                "key_type":      key,
+                "matched_value": val,
+                "entry":         entry,
+                "lights_entry":  lights_entry,
+            })
+    return out
+
+
 def _norm_id(val: str, key: str) -> str:
     """Normalise a formID / model path / node name for comparison
     (case-insensitive; model paths also treat / and \\ as the same separator)."""
@@ -905,9 +923,10 @@ class ResultsWindow(ctk.CTkToplevel):
 
     CHUNK = 500     # rows inserted per UI tick
 
-    def __init__(self, master, on_mark_unsaved, on_log, get_target_path, on_view_3d=None):
+    def __init__(self, master, on_mark_unsaved, on_log, get_target_path, on_view_3d=None,
+                 get_files=None, browse=None):
         super().__init__(master)
-        self.title("Search Results — Light Placer Editor")
+        self.title("Lights — Light Placer Editor")
         self.geometry("1180x780")
         self.minsize(860, 520)
         self.configure(fg_color=BG_DEEP)
@@ -916,6 +935,9 @@ class ResultsWindow(ctk.CTkToplevel):
         self._on_log          = on_log
         self._get_target_path = get_target_path
         self._on_view_3d      = on_view_3d
+        self._get_files       = get_files     # every loaded file, for the browse list
+        self._browse          = browse        # files -> every light in them
+        self._file_paths: dict[str, list] = {}
 
         self._all_matches: list[tuple[pathlib.Path, dict]] = []
         self._gen:       int = 0          # bumped per repopulate; stale batches bail out
@@ -951,8 +973,14 @@ class ResultsWindow(ctk.CTkToplevel):
         # edit panel is packed first (side=bottom) so it is never squeezed out
         self._build_panel()
 
-        wrap = ctk.CTkFrame(self, fg_color=BG_MID, corner_radius=6)
-        wrap.pack(fill="both", expand=True, padx=16, pady=(8, 4))
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=16, pady=(8, 4))
+        # left: every loaded file by folder - a click shows all its lights, nothing to type
+        fwrap = ctk.CTkFrame(body, fg_color=BG_MID, corner_radius=6, width=330)
+        fwrap.pack(side="left", fill="y", padx=(0, 8))
+        fwrap.pack_propagate(False)
+        wrap = ctk.CTkFrame(body, fg_color=BG_MID, corner_radius=6)
+        wrap.pack(side="left", fill="both", expand=True)
         wrap.grid_rowconfigure(0, weight=1)
         wrap.grid_columnconfigure(0, weight=1)
 
@@ -995,6 +1023,81 @@ class ResultsWindow(ctk.CTkToplevel):
         self._tree.bind("<Control-a>", self._select_all)
         self._tree.bind("<Double-1>", self._on_double_click)
         self._tree.bind("<F3>", lambda _e: self._view_3d())
+
+        ctk.CTkLabel(fwrap, text="Loaded files  -  click one to see its lights",
+                     font=FONT_SMALL, text_color=TEXT_DIM, anchor="w").pack(fill="x", padx=8, pady=(6, 2))
+        fbox = ctk.CTkFrame(fwrap, fg_color="transparent")
+        fbox.pack(fill="both", expand=True, padx=(4, 0), pady=(0, 4))
+        self._files = ttk.Treeview(fbox, style="Lights.Treeview", show="tree", selectmode="browse")
+        self._files.column("#0", width=300, stretch=True)
+        fsb = ctk.CTkScrollbar(fbox, command=self._files.yview,
+                               button_color=ACCENT_DIM, button_hover_color=ACCENT)
+        self._files.configure(yscrollcommand=fsb.set)
+        fsb.pack(side="right", fill="y")
+        self._files.pack(side="left", fill="both", expand=True)
+        self._files.bind("<<TreeviewSelect>>", self._on_file_select)
+        self.refresh_files()
+
+    # -- The browse list -----------------------------------------------------
+
+    def refresh_files(self):
+        """Every loaded file, in its folders under the loaded directory, with its light count."""
+        t = self._files
+        keep = t.selection()
+        t.delete(*t.get_children(""))
+        self._file_paths = {}
+        files = list(self._get_files()) if self._get_files else []
+        if not files:
+            t.insert("", "end", iid="none", text="Nothing loaded yet")
+            return
+        target = self._get_target_path()
+        base = target if (target is not None and target.is_dir()) else None
+        counts = {f: len(self._browse([f])) if self._browse else 0 for f in files}
+        total = sum(counts.values())
+        t.insert("", "end", iid="all", open=True,
+                 text=f"All files  ({len(files)} file{'s' if len(files) != 1 else ''}, {total} lights)")
+        self._file_paths["all"] = files
+        open_folders = len(files) <= 60
+        for f in sorted(files, key=lambda q: str(q).lower()):
+            try:
+                rel = f.relative_to(base) if base is not None else pathlib.Path(f.name)
+            except ValueError:
+                rel = pathlib.Path(f.name)
+            parent, acc = "all", []
+            for part in rel.parts[:-1]:
+                acc.append(part.lower())
+                key = "d:" + "/".join(acc)
+                if key not in self._file_paths:
+                    t.insert(parent, "end", iid=key, text=part + "/", open=open_folders)
+                    self._file_paths[key] = []
+                self._file_paths[key].append(f)
+                parent = key
+            iid = "f:" + str(f)
+            t.insert(parent, "end", iid=iid, text=f"{rel.name}  ({counts[f]})")
+            self._file_paths[iid] = [f]
+        for key, paths in self._file_paths.items():     # folder totals
+            if key.startswith("d:"):
+                n = sum(counts[f] for f in paths)
+                t.item(key, text=t.item(key, "text") + f"  ({n})")
+        keep = [k for k in keep if t.exists(k)]
+        if keep:
+            t.selection_set(keep)
+
+    def select_file_node(self, iid: str = "all"):
+        if self._files.exists(iid):
+            self._files.selection_set(iid)
+            self._files.focus(iid)
+            self._files.see(iid)
+
+    def _on_file_select(self, _event=None):
+        sel = self._files.selection()
+        if not sel or self._browse is None or sel[0] not in self._file_paths:
+            return
+        matches = self._browse(self._file_paths[sel[0]])
+        name = self._files.item(sel[0], "text").split("  (")[0]
+        n = len(matches)
+        self.show_matches(matches, f"Browsing {name}: {n} light{'s' if n != 1 else ''}",
+                          browsing=True)
 
     def _build_panel(self):
         panel = ctk.CTkFrame(self, fg_color=BG_MID, corner_radius=6)
@@ -1040,13 +1143,18 @@ class ResultsWindow(ctk.CTkToplevel):
 
     # -- Public API (called from the main app) ------------------------------
 
-    def show_matches(self, all_matches: list, summary_text: str):
+    def show_matches(self, all_matches: list, summary_text: str, browsing: bool = False):
         self._all_matches = all_matches
         self._summary_label.configure(text=summary_text)
         self._sort_col, self._sort_rev = None, False
         self._update_headings()
         self._populate()
-        self._present()
+        if browsing:
+            self.deiconify()              # the file list keeps the keyboard
+        else:
+            if self._files.selection():   # a search's rows: no file is selected
+                self._files.selection_remove(*self._files.selection())
+            self._present()
 
     def has_matches(self) -> bool:
         return bool(self._all_matches)
@@ -1498,7 +1606,9 @@ class LightPlacerApp(ctk.CTk):
         themed_button(search_input_row, "Search", self._do_search,
                       accent=True, height=30, width=76).pack(side="left", padx=(0, 6))
         themed_button(search_input_row, "Results…", self._show_results_window,
-                      height=30, width=84).pack(side="left")
+                      height=30, width=84).pack(side="left", padx=(0, 6))
+        themed_button(search_input_row, "Browse Files…", self._browse_files,
+                      height=30, width=110).pack(side="left")
 
         filter_row = ctk.CTkFrame(srch, fg_color="transparent")
         filter_row.pack(fill="x", pady=(6, 0))
@@ -1533,7 +1643,7 @@ class LightPlacerApp(ctk.CTk):
         # apply-to-all rule builder
         bulk = self._section(
             "APPLY TO ALL",
-            hint="Applies to every search result  ·  Off / blank = unchanged")
+            hint="Applies to every row in the Lights window (a search or a browsed file)  ·  Off / blank = unchanged")
         self._bulk_edit_bar = AdvancedBulkEditBar(bulk, on_apply=self._apply_bulk_rules)
         self._bulk_edit_bar.pack(fill="x")
 
@@ -1925,6 +2035,7 @@ class LightPlacerApp(ctk.CTk):
         if self._results_win is not None and self._results_win.winfo_exists():
             self._results_win.show_empty(
                 "Load a file or directory, then search for a model path or EditorID.")
+            self._results_win.refresh_files()
 
         def work(progress):
             files = collect_json_files(path)
@@ -1966,6 +2077,8 @@ class LightPlacerApp(ctk.CTk):
             self._file_count_label.configure(
                 text=label, text_color=TEXT_WARN if errors else TEXT_OK)
             self._log("INFO", f'Loaded target: "{path}"  ({n} JSON file{"s" if n != 1 else ""})')
+        if self._results_win is not None and self._results_win.winfo_exists():
+            self._results_win.refresh_files()   # the browse list shows what was just loaded
         if not self._viewer.running():     # warm start: the viewer reads the load order now, hidden
             self._viewer.start(hidden=True)
         self._viewer.send_dataset()        # the 3D viewer sees what was just loaded
@@ -2090,8 +2203,31 @@ class LightPlacerApp(ctk.CTk):
                 on_mark_unsaved=self._mark_unsaved,
                 on_log=self._log,
                 get_target_path=lambda: self._target_path,
-                on_view_3d=self._view_in_3d)
+                on_view_3d=self._view_in_3d,
+                get_files=lambda: [f for f in self._json_files if f in self._loaded_data],
+                browse=self._browse_matches)
         return self._results_win
+
+    def _browse_matches(self, files) -> list:
+        """Every light of the given files, as result rows (the browse list)."""
+        out = []
+        for f in files:
+            data = self._loaded_data.get(f)
+            if data is None:
+                continue
+            idx = self._index.get(f)
+            if idx is None:               # dropped after an edit; rebuilt here
+                idx = self._index[f] = build_search_index(data)
+            out.extend((f, m) for m in browse_entries(idx))
+        return out
+
+    def _browse_files(self):
+        if not self._ensure_loaded():
+            return
+        win = self._get_results_window()
+        win.refresh_files()
+        win._present()
+        win.select_file_node("all")
 
     def _show_results_window(self):
         self._get_results_window()._present()

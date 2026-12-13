@@ -20,6 +20,11 @@ Laminin's Light Placer Editor (`LightEditor original.py`, as he sent it 2026-12-
   the first entry of the loaded files (and the first entry of every newly loaded file);
   in the viewer Up / Down steps through the file's entries;
 - the viewer's progress and results in the editor's title bar and log (its errors too);
+- **Browse Files…** beside Search: the Lights window lists every loaded file by folder (with
+  its light count); a click on a file, a folder or All files shows every light in it, ready to
+  edit, with nothing typed. A typed search works as before and shows in the same window;
+- the viewer starts hidden as soon as Light Placer files are loaded, so Open 3D Viewer shows
+  the scene at once; closing the viewer only hides it while the editor runs;
 - **View in 3D** (and F3) in the search results: shows the selected row's entry;
 - every edit is passed to the viewer as it is made (before Save), and a light clicked in
   3D selects its row in the results;
