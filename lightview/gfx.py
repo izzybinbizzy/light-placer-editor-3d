@@ -474,10 +474,10 @@ class Renderer:
                 self.meshes.append(m)
         self.shadow_dirty = True
 
-    def add_ground(self, pos, nrm, idx, matrix):
-        """The game's terrain around the object: an untextured lit surface (context, casts shadows)."""
+    def add_ground(self, pos, nrm, uv, idx, matrix, tex_key, rgba):
+        """One cell of the game's terrain around the object, painted with its own land textures
+        (`rgba`, uploaded as `tex_key`); context, casts and takes shadows."""
         n = len(pos)
-        uv = np.zeros((n, 2))
         tan, bit = compute_tangents(pos, nrm, None, idx)
         col = np.ones((n, 4), np.float32)
         data = np.hstack([pos, nrm, tan, bit, uv, col]).astype("f4")
@@ -503,9 +503,8 @@ class Renderer:
         m.lo, m.hi = c.min(0), c.max(0)
         m.center = (m.lo + m.hi) * 0.5
         m.double_sided = True
-        if "__ground__" not in self.textures:      # an earth tone: the land's own textures are not read
-            self.upload_texture("__ground__", np.array([[[96, 88, 74, 255]]], np.uint8))
-        m.textures = {"diffuse": "__ground__"}
+        self.upload_texture(tex_key.lower(), rgba)
+        m.textures = {"diffuse": tex_key}
         m.emissive_override = None
         m.pbr = False
         m.context = True
@@ -692,10 +691,15 @@ class Renderer:
             L = self.lights[li]
             self._set(p, "u_lpos", tuple(float(x) for x in L.position))
             self._set(p, "u_far", float(max(L.radius, 1.0)))
+            # only what the light reaches can cast into its map: box vs sphere
+            lp = np.asarray(L.position, float)
+            r = float(max(L.radius, 1.0))
+            near = [m for m in casters
+                    if float(np.sum((np.clip(lp, m.lo, m.hi) - lp) ** 2)) <= r * r]
             for face in range(6):
                 fbo.viewport = (face * SHADOW_FACE, row * SHADOW_FACE, SHADOW_FACE, SHADOW_FACE)
                 self._set(p, "u_face_vp", gl_mat(self.face_vp[face]))
-                for m in casters:
+                for m in near:
                     self._set(p, "u_model", gl_mat(m.model))
                     m.shadow_vao.render(moderngl.TRIANGLES, vertices=m.count)
 

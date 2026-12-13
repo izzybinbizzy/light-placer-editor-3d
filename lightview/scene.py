@@ -15,7 +15,25 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import esp, nif, placer, refs, vfs
+from . import dds, esp, nif, placer, refs, vfs
+
+
+def texture_rel(path: str) -> str:
+    """A texture path as the game looks it up: from its 'textures\\' folder on. Many meshes carry
+    their author's full build path ('skyrimhd\\build\\pc\\data\\textures\\...'); the game drops
+    everything before 'textures\\'."""
+    p = path.replace("/", "\\").strip().lstrip("\\")
+    low = p.lower()
+    if low.startswith("textures\\"):
+        return p
+    k = low.find("\\textures\\")
+    if k >= 0:
+        return p[k + 1:]
+    if low.startswith("data\\"):
+        p = p[5:]
+        if p.lower().startswith("textures\\"):
+            return p
+    return "textures\\" + p
 
 
 def model_key(s: str) -> str:
@@ -240,6 +258,8 @@ class World:
         self.source = source
         self.records = None
         self.clear_cache()
+        self.__dict__.pop("_land_images", None)       # a new load order paints its own ground
+        self.__dict__.pop("_land_cache", None)
         if progress:
             progress("Reading the load order (%d plugins)..." % len(source.plugins))
         self.records = esp.Records(source, progress=progress)
@@ -345,12 +365,77 @@ class World:
                 self._placements, self._placements_src = pl, self.source
         return pl
 
+    LAND_TILES = 3              # a landscape texture repeats 3 times across a quarter cell
+    LAND_PIXELS = 256           # each quarter cell is painted 256 pixels square
+    DEFAULT_LAND = "textures\\landscape\\dirt02.dds"     # the game's own default land texture
+
+    def _land_texture(self, form_key) -> np.ndarray:
+        """A landscape texture's colors (h, w, 3 float 0..1), loaded once."""
+        path = self.records.land_texture(form_key) if form_key else None
+        rel = texture_rel(path) if path else self.DEFAULT_LAND
+        cache = self.__dict__.setdefault("_land_cache", {})
+        key = rel.lower()
+        if key not in cache:
+            img = None
+            data, _o = self.source.read(rel)
+            if data is not None:
+                try:
+                    img = dds.load_dds(data, 256)[0][:, :, :3].astype(np.float32) / 255.0
+                except Exception:          # a broken texture paints the plain earth tone instead
+                    img = None
+            if img is None:
+                img = np.full((4, 4, 3), (0.38, 0.35, 0.29), np.float32)
+            cache[key] = img
+        return cache[key]
+
+    def _tiled(self, img: np.ndarray) -> np.ndarray:
+        n = self.LAND_PIXELS
+        h, w = img.shape[:2]
+        ys = (np.arange(n) * h * self.LAND_TILES // n) % h
+        xs = (np.arange(n) * w * self.LAND_TILES // n) % w
+        return img[ys][:, xs]
+
+    @staticmethod
+    def _up(a: np.ndarray, n: int) -> np.ndarray:
+        """Bilinear resample of a square grid of samples (edges on the first / last pixel)."""
+        k = a.shape[0]
+        t = np.linspace(0, k - 1, n)
+        i0 = np.clip(np.floor(t).astype(int), 0, k - 2)
+        f = (t - i0).astype(np.float32)
+        a = a.astype(np.float32)
+        rows = a[i0] * (1 - f)[:, None, *([None] * (a.ndim - 2))] + a[i0 + 1] * f[:, None, *([None] * (a.ndim - 2))]
+        cols = rows[:, i0] * (1 - f)[None, :, *([None] * (a.ndim - 2))] + rows[:, i0 + 1] * f[None, :, *([None] * (a.ndim - 2))]
+        return cols
+
+    def land_image(self, land: dict) -> np.ndarray:
+        """A cell's ground painted as the game layers it: each quarter's base texture, its
+        alpha layers in order by their 17 x 17 opacities, times the cell's vertex colors.
+        Row 0 is the cell's south edge (uv v = 0)."""
+        n = self.LAND_PIXELS
+        img = np.zeros((2 * n, 2 * n, 3), np.float32)
+        res = land.get("resolve") or (lambda raw: None)
+        for q in range(4):
+            qx, qy = q % 2, q // 2
+            col = self._tiled(self._land_texture(res(land["base"][q]))).copy()
+            for quad, _lay, tex, op in land["layers"]:
+                if quad != q:
+                    continue
+                a = self._up(np.clip(op, 0.0, 1.0), n)[:, :, None]
+                col = col * (1 - a) + self._tiled(self._land_texture(res(tex))) * a
+            img[qy * n:(qy + 1) * n, qx * n:(qx + 1) * n] = col
+        if land.get("colors") is not None:
+            img *= self._up(land["colors"].astype(np.float32) / 255.0, 2 * n)
+        rgba = np.empty((2 * n, 2 * n, 4), np.uint8)
+        rgba[:, :, :3] = np.clip(img * 255.0, 0, 255).astype(np.uint8)
+        rgba[:, :, 3] = 255
+        return rgba
+
     def surroundings(self, t: Target, which: int, radius: float, limit: int, progress=None) -> dict:
         """What stands around placement `which` of the target in the game world, in the target's
         own space (the target at the origin, as the viewer draws it)."""
         pl = self.placements(progress)
         hits = pl.find(t.form_key if t.kind == "form" else None, t.model)
-        out = {"count": len(hits), "which": 0, "groups": [], "where": "", "objects": 0, "ground": None}
+        out = {"count": len(hits), "which": 0, "groups": [], "where": "", "objects": 0, "ground": []}
         if not len(hits):
             out["where"] = "not placed anywhere in the load order"
             return out
@@ -373,9 +458,17 @@ class World:
                 out["groups"].append((nf, mats))
                 n += len(mats)
         out["objects"] = n
-        g = refs.ground_mesh(pl, ref, radius)
-        if g is not None:
-            out["ground"] = (g[0], g[1], g[2], inv)
+        out["ground"] = []
+        for c in refs.ground_cells(pl, ref, radius):
+            key = "__land__%d_%d_%d" % c["key"]
+            cache = self.__dict__.setdefault("_land_images", {})
+            img = cache.get(key)
+            if img is None:
+                img = self.land_image(c["land"])
+                if len(cache) >= 36:                   # oldest first
+                    cache.pop(next(iter(cache)))
+                cache[key] = img
+            out["ground"].append((c["pos"], c["nrm"], c["uv"], c["idx"], inv, key, img))
         out["where"] = "cell %s at (%.0f, %.0f, %.0f)" % (pl.describe_cell(ref), *(float(x) for x in ref["pos"]))
         return out
 

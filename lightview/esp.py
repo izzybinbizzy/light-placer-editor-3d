@@ -28,7 +28,7 @@ MODEL_SIGS = {b"STAT", b"MSTT", b"MISC", b"ACTI", b"FURN", b"CONT", b"DOOR", b"F
               b"WEAP", b"AMMO", b"BOOK", b"INGR", b"ALCH", b"SCRL", b"SLGM", b"KEYM", b"IDLM",
               b"TACT", b"ARTO", b"PROJ", b"EXPL", b"HAZD", b"ADDN", b"MOVS", b"BPTD", b"GRAS",
               b"ARMO", b"ARMA", b"RFCT", b"LIGH", b"SPGD", b"TXST", b"LVLI"}
-WANTED = MODEL_SIGS | {LIGHT_SIG}
+WANTED = MODEL_SIGS | {LIGHT_SIG, b"LTEX"}
 
 FLAG_ESM = 0x1
 FLAG_COMPRESSED = 0x40000
@@ -59,7 +59,7 @@ LIGHT_FLAG_NAMES = [
     (LF_LINEAR, "Linear (CS)"),
 ]
 
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 
 def _zstr(b: bytes) -> str:
@@ -113,6 +113,10 @@ def _parse_record(sig: bytes, data: bytes):
             out["fade"] = struct.unpack_from("<f", d)[0]
         elif s == b"DATA" and sig == b"RFCT" and len(d) >= 4:
             out["art"] = struct.unpack_from("<I", d)[0]
+        elif s == b"TNAM" and sig == b"LTEX" and len(d) >= 4:
+            out["txst"] = struct.unpack_from("<I", d)[0]
+        elif s == b"TX00" and sig == b"TXST":
+            out["diffuse"] = _zstr(d)
         elif s == b"PFIG" and sig in (b"FLOR", b"TREE") and len(d) >= 4:
             out["produce"] = struct.unpack_from("<I", d)[0]
     if armas:
@@ -329,6 +333,14 @@ class Records:
         if rec.get("model"):
             return rec["model"], rec, ""
         return None, rec, "%s record has no model" % sig
+
+    def land_texture(self, key) -> str | None:
+        """A landscape texture (LTEX) form's diffuse map, through its texture set."""
+        rec = self.records.get(key)
+        if not rec or rec["sig"] != "LTEX" or not rec.get("txst"):
+            return None
+        ts = self.records.get(self.resolve_link(rec, rec["txst"]))
+        return (ts or {}).get("diffuse") or None
 
     def has_produce(self, key) -> bool:
         rec = self.records.get(key)

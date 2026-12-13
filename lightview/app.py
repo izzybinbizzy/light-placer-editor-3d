@@ -44,6 +44,9 @@ KEYS_HELP = [
 ]
 
 
+texture_rel = scene.texture_rel
+
+
 _OUT = None          # the pipe to the editor (fd 1 opened directly: a windowed build has no sys.stdout)
 
 
@@ -285,9 +288,7 @@ class Viewer:
             self._mark()
 
     def _texture_request(self, path):
-        p = path.replace("/", "\\").strip().lstrip("\\")
-        if not p.lower().startswith("textures\\"):
-            p = "textures\\" + p
+        p = texture_rel(path)
         key = path.lower()
         if key in self.rend.textures or key in self.tex_pending or key in self.tex_failed:
             return
@@ -317,8 +318,8 @@ class Viewer:
             self.opts["world_which"] = ctx["which"]
             for nf, mats in ctx["groups"]:
                 self.rend.add_instances(nf, mats, self._texture_request, self.world.texture_plan)
-            if ctx.get("ground") is not None:
-                self.rend.add_ground(*ctx["ground"])
+            for g in ctx.get("ground") or []:
+                self.rend.add_ground(*g)
         if len(self.rend.textures) > 160:            # keep video memory in check over a long session
             self.rend.drop_textures({p.lower() for m in self.rend.meshes for p in m.textures.values()})
         center, radius, lo, hi = self.rend.bounds(solid_only=True)
