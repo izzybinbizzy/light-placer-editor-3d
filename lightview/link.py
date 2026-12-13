@@ -27,7 +27,12 @@ def viewer_command() -> list[str]:
 
 
 def log_path() -> str:
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    """Beside the viewer's caches: %LOCALAPPDATA%\\LightPlacerViewer on Windows, the user's cache
+    folder on Linux (never the home folder, which the first Linux builds' cleanup empties)."""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    else:
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
     d = os.path.join(base, "LightPlacerViewer")
     os.makedirs(d, exist_ok=True)
     return os.path.join(d, "viewer log.txt")

@@ -130,10 +130,12 @@ GRAPH = "\x00graph"
 class Panel:
     """Lines of (text, color, bold, swatch) laid out top-down."""
 
-    def __init__(self, width, size=14):
+    def __init__(self, width, size=14, bg=PANEL, border=None):
         self.width = width
         self.size = size
         self.lines = []
+        self.bg = bg                # the panel's fill
+        self.border = border        # a 1-pixel frame (a menu), or None
 
     def add(self, text, color=TEXT, bold=False, swatch=None, indent=0):
         self.lines.append((str(text), color, bold, swatch, indent))
@@ -206,6 +208,13 @@ def render(size, panels):
     w, h = max(size[0], 1), max(size[1], 1)
     g = _gdi()
     out = np.zeros((h, w, 4), np.uint8)
+    # a framed panel (a menu) is a layer above the rest: drawn whole after them, text included
+    _draw(out, g, w, h, [p for p in panels if p[0].border is None])
+    _draw(out, g, w, h, [p for p in panels if p[0].border is not None])
+    return out
+
+
+def _draw(out, g, w, h, panels):
     texts = {}                                    # color -> [(x, y, text, size, bold)]
     for panel, anchor in panels:
         if not panel.lines:
@@ -222,11 +231,17 @@ def render(size, panels):
                 rows.append((part, color, bold, swatch if k == 0 else None, indent + (12 if k else 0)))
         ph = 12 + sum((r[2] + 6) if r[0] == GRAPH else lh for r in rows)
         pw = panel.width
-        x = 10 if anchor in ("tl", "bl") else w - pw - 10
-        y = 10 if anchor in ("tl", "tr") else h - ph - 10
-        y = max(y, 10)
+        if isinstance(anchor, tuple):            # (x, y): a menu at the cursor, kept on screen
+            x = int(min(max(anchor[0], 0), max(w - pw, 0)))
+            y = int(min(max(anchor[1], 0), max(h - ph, 0)))
+        else:
+            x = 10 if anchor in ("tl", "bl") else w - pw - 10
+            y = 10 if anchor in ("tl", "tr") else h - ph - 10
+            y = max(y, 10)
         ph = min(ph, h - 20)
-        _rounded(out, x, y, x + pw, y + ph, PANEL)
+        if panel.border is not None:
+            _rounded(out, x - 1, y - 1, x + pw + 1, y + ph + 1, panel.border)
+        _rounded(out, x, y, x + pw, y + ph, panel.bg)
         cy = y + 7
         for part, color, bold, swatch, indent in rows:
             if part == GRAPH:
@@ -264,4 +279,3 @@ def render(size, panels):
             rgb = dst[:, :3] * (1.0 - a) + np.array(color[:3], np.float32) * a
             alpha = np.maximum(dst[:, 3:4], a * 255.0)
             out[ys, xs] = np.concatenate([rgb, alpha], axis=1).clip(0, 255).astype(np.uint8)
-    return out

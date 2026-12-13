@@ -360,10 +360,11 @@ class World:
         """The placed-object index of the load order, built once: a second caller (the background
         warm-up and a build) waits for the first instead of reading it twice."""
         with self._placements_lock:
+            src, rec = self.source, self.records         # one load order, read and stored as one
             pl = getattr(self, "_placements", None)
-            if pl is None or getattr(self, "_placements_src", None) is not self.source:
-                pl = refs.Placements(self.source, self.records, progress=progress)
-                self._placements, self._placements_src = pl, self.source
+            if pl is None or getattr(self, "_placements_src", None) is not src:
+                pl = refs.Placements(src, rec, progress=progress)
+                self._placements, self._placements_src = pl, src
             return pl
 
     def warm_placements(self):

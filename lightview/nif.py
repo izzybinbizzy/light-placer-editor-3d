@@ -393,7 +393,7 @@ def read_nif(data: bytes, path: str = "") -> NifFile:
             kids = []
             for ci in ctx.children.get(i, []):
                 c = objects[ci] if 0 <= ci < num_blocks else None
-                if c is not None and c.parent is None and c is not p:
+                if c is not None and c.parent is None and c is not p and not _is_ancestor(c, p):
                     c.parent = p
                     kids.append(c)
             p.children = kids
@@ -758,6 +758,17 @@ class _Ctx:
         s.textures = [src, grey]
         return s
 
+
+
+def _is_ancestor(a, b) -> bool:
+    """True when `a` is `b` or above it: making `a` b's child would close a loop (a broken file)."""
+    seen = 0
+    while b is not None and seen < 100000:
+        if b is a:
+            return True
+        b = b.parent
+        seen += 1
+    return False
 
 
 def _read_skin_transform(r):

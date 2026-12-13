@@ -295,7 +295,7 @@ def _cached(path: str):
             pass
     tables = read_refs(path)
     masters, rows, cells, lands, worlds = tables
-    tmp = f[:-4] + " tmp.npz"
+    tmp = f[:-4] + " tmp %d.npz" % os.getpid()        # two viewers never share a half-written file
     try:
         np.savez(tmp, stamp=stamp, masters=np.array(masters, dtype=str), refs=rows, cells=cells,
                  lands=lands, worlds=worlds)
@@ -408,10 +408,31 @@ class Placements:
                     self.worlds_with_land.add(int(row["world"]))
         self._save_merged(stamp)
 
-    _MERGED_NAME = "load order merged.npz"
+    _MERGED_PREFIX = "load order "
+    _MERGED_KEEP = 4               # merged files kept (one per load order: profile switches stay fast)
 
     def _merged_path(self) -> str:
-        return os.path.join(_cache_folder(), self._MERGED_NAME)
+        """One merged file per load order, named by the plugin list (its sizes and times are
+        checked inside, by the stamp)."""
+        crc = zlib.crc32("\n".join(self.order).encode("utf-8"))
+        return os.path.join(_cache_folder(), "%s%08x merged.npz" % (self._MERGED_PREFIX, crc))
+
+    @classmethod
+    def _trim_merged(cls, keep_path: str):
+        folder = os.path.dirname(keep_path)
+        try:
+            names = [n for n in os.listdir(folder)
+                     if n.startswith(cls._MERGED_PREFIX) and n.endswith(" merged.npz")]
+        except OSError:
+            return
+        full = sorted((os.path.join(folder, n) for n in names),
+                      key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0, reverse=True)
+        for p in full[cls._MERGED_KEEP:]:
+            if os.path.normcase(p) != os.path.normcase(keep_path):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
     def _save_merged(self, stamp: str):
         """Every merged table into one file, read back whole by the next start of the same load order."""
@@ -440,10 +461,11 @@ class Placements:
             "plugin_masters": np.array(["\n".join(self.masters.get(i, [])) for i in order_ids], dtype=str),
         }
         f = self._merged_path()
-        tmp = f[:-4] + " tmp.npz"
+        tmp = f[:-4] + " tmp %d.npz" % os.getpid()
         try:
             np.savez(tmp, **tables)
             os.replace(tmp, f)
+            self._trim_merged(f)
         except OSError:
             try:
                 os.remove(tmp)

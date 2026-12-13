@@ -142,10 +142,13 @@ def main():
     check(np.allclose(p[:3], [100, 198, 10]), "placement: +90 degrees about Z turns +x to -y, scale 2 (%s)" % p[:3])
 
     folder = os.path.join(TMP, "LightPlacerViewer", "refs v%d" % refs.CACHE_VERSION)
-    merged = refs.Placements._MERGED_NAME
-    cache = [f for f in os.listdir(folder) if f != merged]
-    check(len(cache) == 2 and os.path.isfile(os.path.join(folder, merged)),
-          "cache: one file per plugin (%d) and the merged load order" % len(cache))
+    def is_merged(f):
+        return f.startswith(refs.Placements._MERGED_PREFIX) and f.endswith(" merged.npz")
+
+    merged = [f for f in os.listdir(folder) if is_merged(f)]
+    cache = [f for f in os.listdir(folder) if not is_merged(f)]
+    check(len(cache) == 2 and len(merged) == 1,
+          "cache: one file per plugin (%d) and the merged load order (%d)" % (len(cache), len(merged)))
     again = refs.Placements(Source, Records)
     check(len(os.listdir(folder)) == 3 and sorted(again.refs["key"].tolist()) == sorted(pl.refs["key"].tolist())
           and again.ground == pl.ground and again.cell_name == pl.cell_name and again.worlds == pl.worlds
@@ -155,8 +158,23 @@ def main():
     st = os.stat(patch)
     os.utime(patch, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000_000))
     refs.Placements(Source, Records)
-    check(len([f for f in os.listdir(folder) if f != merged]) == 2,
+    check(len([f for f in os.listdir(folder) if not is_merged(f)]) == 2
+          and len([f for f in os.listdir(folder) if is_merged(f)]) == 1,
           "cache: an edited plugin rebuilds its own file and the merged one, nothing piles up")
+
+    class SourceBaseOnly(Source):                    # a second profile: another load order
+        plugins = ["Base.esm"]
+
+    only = refs.Placements(SourceBaseOnly, Records)
+    check(len([f for f in os.listdir(folder) if is_merged(f)]) == 2
+          # without Patch.esp the reference it deletes (0x400) is back
+          and sorted(only.form_key(int(k)) for k in only.refs["key"]) == [("base.esm", 0x400), ("base.esm", 0x700)],
+          "cache: a second load order keeps its own merged file beside the first (%d files, %s)" % (
+              len([f for f in os.listdir(folder) if is_merged(f)]),
+              sorted(only.form_key(int(k)) for k in only.refs["key"])))
+    again2 = refs.Placements(Source, Records)
+    check(sorted(again2.refs["key"].tolist()) == sorted(pl.refs["key"].tolist()),
+          "cache: switching back reads the first load order's file, not the second's")
 
     broken = os.path.join(d, "Broken.esp")
     write(broken, tes4([]) + b"GRUP" + struct.pack("<I", 0) + b"CELL" + b"\x00" * 12 + b"\x00" * 64)

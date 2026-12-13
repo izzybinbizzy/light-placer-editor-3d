@@ -257,6 +257,18 @@ in vec3 v_rel;
 void main() { gl_FragDepth = clamp(length(v_rel) / u_far, 0.0, 1.0); }
 """
 
+PICK_VS = """
+#version 330
+uniform mat4 u_vp; uniform mat4 u_model;
+in vec3 in_pos;
+void main() { gl_Position = u_vp * u_model * vec4(in_pos, 1.0); }
+"""
+
+PICK_FS = """
+#version 330
+void main() {}
+"""
+
 FLAT_VS = """
 #version 330
 uniform mat4 u_viewproj;
@@ -389,6 +401,10 @@ class Renderer:
         self.flat_prog = ctx.program(vertex_shader=FLAT_VS, fragment_shader=FLAT_FS)
         self.marker_prog = ctx.program(vertex_shader=MARKER_VS, fragment_shader=MARKER_FS)
         self.hud_prog = ctx.program(vertex_shader=HUD_VS, fragment_shader=HUD_FS)
+        self.pick_prog = ctx.program(vertex_shader=PICK_VS, fragment_shader=PICK_FS)
+        self._pick_vaos: dict = {}           # id(vbo) -> its depth-only vertex array
+        self._pick_tex = None
+        self._pick_fbo = None
         self.ubo = ctx.buffer(reserve=MAX_LIGHTS * 64 + 16)
         self.ubo.write(b"\x00" * (MAX_LIGHTS * 64 + 16))
         if "Lights" in self.mesh_prog:
@@ -434,6 +450,9 @@ class Renderer:
     # -- scene -------------------------------------------------------------------
 
     def clear_scene(self):
+        for vao in self._pick_vaos.values():
+            vao.release()
+        self._pick_vaos = {}
         for m in self.meshes:
             if getattr(m, "shared", False):
                 continue            # an instance: its buffers belong to the first copy
@@ -702,6 +721,53 @@ class Renderer:
                 for m in near:
                     self._set(p, "u_model", gl_mat(m.model))
                     m.shadow_vao.render(moderngl.TRIANGLES, vertices=m.count)
+
+    def pick_depth(self, vp, size, px, py):
+        """The world point drawn at framebuffer pixel (px, py) (top-left origin), or None over
+        empty space: the solid shapes' depth rendered into 3x3 pixels around it."""
+        w, h = int(size[0]), int(size[1])
+        if w <= 0 or h <= 0 or not (0 <= px < w and 0 <= py < h):
+            return None
+        if self._pick_fbo is None:
+            self._pick_tex = self.ctx.depth_texture((3, 3))
+            self._pick_tex.compare_func = ""
+            self._pick_fbo = self.ctx.framebuffer(depth_attachment=self._pick_tex)
+        cx = 2.0 * (px + 0.5) / w - 1.0
+        cy = 1.0 - 2.0 * (py + 0.5) / h
+        sx, sy = w / 3.0, h / 3.0
+        pick = np.array([[sx, 0, 0, -cx * sx], [0, sy, 0, -cy * sy], [0, 0, 1, 0], [0, 0, 0, 1]], float)
+        ctx = self.ctx
+        fbo = self._pick_fbo
+        fbo.use()
+        fbo.viewport = (0, 0, 3, 3)
+        fbo.clear(depth=1.0)
+        ctx.enable(moderngl.DEPTH_TEST)
+        ctx.disable(moderngl.CULL_FACE)
+        ctx.disable(moderngl.BLEND)
+        wire = ctx.wireframe
+        ctx.wireframe = False
+        p = self.pick_prog
+        self._set(p, "u_vp", gl_mat(pick @ vp))
+        for m in self.meshes:
+            if m.blend or (m.shape.shader is not None and m.shape.shader.kind == "effect"):
+                continue                  # glows and see-through parts are not a place to stand on
+            vao = self._pick_vaos.get(id(m.vbo))
+            if vao is None:
+                vao = ctx.vertex_array(p, [(m.vbo, "3f 60x", "in_pos")], index_buffer=m.ibo,
+                                       index_element_size=4)
+                self._pick_vaos[id(m.vbo)] = vao
+            self._set(p, "u_model", gl_mat(m.model))
+            vao.render(moderngl.TRIANGLES, vertices=m.count)
+        ctx.wireframe = wire
+        depth = np.frombuffer(self._pick_tex.read(), np.float32)
+        ctx.screen.use()                  # every draw binds its own target; leave the window's bound
+        d = float(depth[4]) if len(depth) >= 5 else 1.0
+        if not d < 0.999999:
+            return None
+        q = np.linalg.inv(vp) @ np.array([cx, cy, 2.0 * d - 1.0, 1.0])
+        if abs(q[3]) < 1e-12:
+            return None
+        return q[:3] / q[3]
 
     # -- overlays ------------------------------------------------------------------
 

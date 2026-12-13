@@ -89,7 +89,8 @@ except subprocess.TimeoutExpired:
     p.kill()
 if p.poll() is not None:
     print("viewer stderr:", p.stderr.read().decode("utf-8", "replace")[-3000:])
-logf = os.path.join(os.path.expanduser("~"), "LightPlacerViewer", "viewer log.txt")
+logf = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"),
+                    "LightPlacerViewer", "viewer log.txt")
 if os.path.isfile(logf):
     print("viewer log:", open(logf, encoding="utf-8", errors="replace").read()[-3000:])
 print("FAIL:\n  " + "\n  ".join(fails) if fails else "PASS")

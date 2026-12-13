@@ -35,7 +35,8 @@ WORLD_RADIUS = 2048          # how far around the placement the surroundings rea
 WORLD_LIMIT = 600            # at most this many objects, nearest first
 
 KEYS_HELP = [
-    "Left drag: orbit    Right / middle drag: pan    Wheel: zoom    Click a light: select it",
+    "Left drag: orbit   Right / middle drag: pan   Wheel or Ctrl+right drag: zoom   Click a light: select it (Esc: none)",
+    "Double-click: zoom in on that spot   Middle click: center on that spot   Right click: menu   Back / Forward buttons: entries",
     "F frame model   L frame light   Tab next light   S solo light   A all groups for this object",
     "R radius rings   M markers   N node points   G grid   H fill light   P shadows   T textures",
     "C surroundings: the objects placed around it in the game   , / . previous / next placement",
@@ -130,6 +131,10 @@ class Viewer:
         self.drag = None
         self.mouse = (0.0, 0.0)
         self.press_pos = None
+        self.press_button = None
+        self.last_click = (0.0, 0.0, 0.0)  # time, x, y of the last left click (double-click)
+        self.menu = None                   # the right-click menu: {"x", "y", "items", "hover"}
+        self.menu_at = (0.0, 0.0)
         self.hover_node = ""
         self.node_points = []
         glfw.set_cursor_pos_callback(self.win, self._on_move)
@@ -496,7 +501,16 @@ class Viewer:
     def _on_move(self, win, x, y):
         dx, dy = x - self.mouse[0], y - self.mouse[1]
         self.mouse = (x, y)
-        if self.drag == "orbit":
+        if self.menu is not None:
+            hit = self._menu_hit(x, y)
+            if hit != self.menu["hover"]:
+                self.menu["hover"] = hit
+                self._mark()
+            return
+        if self.drag == "zoom":
+            self.dist = float(np.clip(self.dist * (1.01 ** dy), 1.0, 500000.0))
+            self._mark(False)
+        elif self.drag == "orbit":
             self.yaw -= dx * 0.008
             self.pitch = float(np.clip(self.pitch + dy * 0.008, -1.55, 1.55))
             self._mark(False)
@@ -521,18 +535,59 @@ class Viewer:
 
     def _on_button(self, win, button, action, mods):
         g = self.glfw
+        left, mid, right = g.MOUSE_BUTTON_LEFT, g.MOUSE_BUTTON_MIDDLE, g.MOUSE_BUTTON_RIGHT
+        if button not in (left, mid, right):
+            back, fwd = getattr(g, "MOUSE_BUTTON_4", 3), getattr(g, "MOUSE_BUTTON_5", 4)
+            if action == g.PRESS and button in (back, fwd):  # back / forward: the file's entries
+                self.step_entry(-1 if button == back else 1)
+            return
+        if self.menu is not None:
+            # a menu is open: a click picks from it or closes it, and does nothing else
+            if action == g.RELEASE:
+                hit = self._menu_hit(*self.mouse)
+                item = self.menu["items"][hit] if hit is not None else None
+                self.menu = None
+                self._mark()
+                if item is not None and button == left:
+                    item[1]()
+            self.press_button = None
+            self.drag = None
+            return
         if action == g.PRESS:
+            if self.drag is not None:                    # a second button during a drag: ignored
+                return
             self.press_pos = self.mouse
-            if button == g.MOUSE_BUTTON_LEFT and not (mods & g.MOD_SHIFT):
+            self.press_button = button
+            alt, ctrl, shift = mods & g.MOD_ALT, mods & g.MOD_CONTROL, mods & g.MOD_SHIFT
+            if button == right and (alt or ctrl):
+                self.drag = "zoom"                       # Maya: Alt + right drag dollies
+            elif button == left and not shift:
                 self.drag = "orbit"
             else:
                 self.drag = "pan"
         elif action == g.RELEASE:
+            if button != self.press_button:
+                return
             moved = (self.press_pos is None or abs(self.mouse[0] - self.press_pos[0]) +
                      abs(self.mouse[1] - self.press_pos[1]) > 4)
-            if button == g.MOUSE_BUTTON_LEFT and not moved:
-                self._click(*self.mouse)
             self.drag = None
+            self.press_button = None
+            if moved:
+                return
+            x, y = self.mouse
+            if button == left:
+                t0, lx, ly = self.last_click
+                now = time.time()
+                if now - t0 < 0.4 and abs(x - lx) + abs(y - ly) < 8:
+                    self.last_click = (0.0, 0.0, 0.0)
+                    self._focus_at(x, y, zoom=0.5)       # double-click: in on that spot
+                else:
+                    self.last_click = (now, x, y)
+                    self._click(x, y)
+            elif button == mid:
+                self._focus_at(x, y, zoom=1.0)           # middle click: center on that spot
+            elif button == right:
+                self._open_menu(x, y)
 
     def _on_scroll(self, win, dx, dy):
         self.dist = float(np.clip(self.dist * (0.87 ** dy), 1.0, 500000.0))
@@ -549,16 +604,126 @@ class Viewer:
         sy = (1 - (ndc[:, 1] * 0.5 + 0.5)) * h
         return sx, sy, ok
 
-    def _click(self, x, y):
+    def _light_at(self, x, y):
+        """The light whose marker is drawn within 16 pixels of (x, y), nearest first."""
         v = self.view
         if not v or not v.lights:
-            return
+            return None
         sx, sy, ok = self._project([L.position for L in v.lights])
         d = np.hypot(sx - x, sy - y)
         d[~ok] = 1e9
         i = int(np.argmin(d))
-        if d[i] <= 16:
+        return i if d[i] <= 16 else None
+
+    def _click(self, x, y):
+        # a click on empty space keeps the selection (its panel stays; Escape clears it), so the
+        # first click of a double-click never throws it away
+        i = self._light_at(x, y)
+        if i is not None:
             self.select(i, tell_editor=True)
+
+    def _spot_at(self, x, y):
+        """The world point under the cursor: a light's marker, else the surface drawn there."""
+        i = self._light_at(x, y)
+        if i is not None:
+            return np.array(self.view.lights[i].position, float)
+        w, h = self.glfw.get_window_size(self.win)
+        fw, fh = self.glfw.get_framebuffer_size(self.win)
+        if w <= 0 or h <= 0 or fw <= 0 or fh <= 0:
+            return None
+        view, proj, _eye = self.matrices((fw, fh))
+        try:
+            return self.rend.pick_depth(proj @ view, (fw, fh), int(x * fw / w), int(y * fh / h))
+        except Exception:                                # no spot rather than a broken view
+            self.result_q.put(("log", traceback.format_exc()))
+            return None
+
+    def _focus_at(self, x, y, zoom=1.0):
+        """Make the spot under the cursor the centre of the view and of orbiting, the angle kept;
+        zoom < 1 moves in toward it. Over empty space nothing moves."""
+        p = self._spot_at(x, y)
+        if p is None or not np.all(np.isfinite(p)):
+            return
+        eye = self.eye()
+        self.target = np.asarray(p, float)
+        self.dist = float(np.clip(min(self.dist, float(np.linalg.norm(eye - self.target))) * zoom,
+                                  4.0, 500000.0))
+        self._mark()
+
+    # -- the right-click menu ----------------------------------------------------
+
+    MENU_WIDTH = 320
+    MENU_SIZE = 14
+
+    def _menu_items(self):
+        """(label, action) rows; None is a gap. Each action is the key that does the same, so
+        the menu and the keys can never drift apart."""
+        g, o = self.glfw, self.opts
+
+        def key(k):
+            return lambda: self._on_key(self.win, k, 0, g.PRESS, 0)
+
+        def tick(on, text):
+            return ("[x]  " if on else "[  ]  ") + text
+        has_light = self.view is not None and self.selected is not None
+        mx, my = self.menu_at
+        rows = [("Frame the object   (F)", key(g.KEY_F))]
+        if has_light:
+            rows.append(("Frame the selected light   (L)", key(g.KEY_L)))
+        rows.append(("Center on this spot   (middle click)", lambda: self._focus_at(mx, my, 1.0)))
+        rows.append(("Zoom in on this spot   (double-click)", lambda: self._focus_at(mx, my, 0.5)))
+        rows.append(None)
+        rows.append((tick(o["world"], "Surroundings   (C)"), key(g.KEY_C)))
+        if o["world"]:
+            rows.append(("Next placement   (.)", key(g.KEY_PERIOD)))
+            rows.append(("Previous placement   (,)", key(g.KEY_COMMA)))
+        rows.append((tick(o["shadows"], "Shadows   (P)"), key(g.KEY_P)))
+        if has_light:
+            rows.append((tick(o["solo"], "Only the selected light   (S)"), key(g.KEY_S)))
+        rows.append((tick(self.show_all, "Every loaded file's lights   (A)"), key(g.KEY_A)))
+        rows.append((tick(o["textures"], "Textures   (T)"), key(g.KEY_T)))
+        rows.append((tick(o["grid"], "Grid   (G)"), key(g.KEY_G)))
+        rows.append((tick(o["headlight"], "Fill light   (H)"), key(g.KEY_H)))
+        rows.append((tick(o["wireframe"], "Wireframe   (W)"), key(g.KEY_W)))
+        rows.append(("Reach rings: %s   (R)" % ["off", "selected", "all"][o["rings"]], key(g.KEY_R)))
+        rows.append(None)
+        for n, (k, text) in enumerate(((g.KEY_1, "Lit"), (g.KEY_2, "Unlit"), (g.KEY_3, "Normals"),
+                                       (g.KEY_4, "Grey clay"), (g.KEY_5, "Reach map"))):
+            rows.append((tick(o["mode"] == n, "%s   (%d)" % (text, n + 1)), key(k)))
+        rows.append(None)
+        rows.append((tick(o["help"], "Key list on screen   (F1)"), key(g.KEY_F1)))
+        rows.append(("Reload   (F5)", key(g.KEY_F5)))
+        return rows
+
+    def _open_menu(self, x, y):
+        self.menu_at = (x, y)
+        self.menu = {"x": x, "y": y, "items": self._menu_items(), "hover": None}
+        self._mark()
+
+    def _menu_scale(self):
+        w, _h = self.glfw.get_window_size(self.win)
+        fw, _fh = self.glfw.get_framebuffer_size(self.win)
+        return (fw / w) if w > 0 and fw > 0 else 1.0
+
+    def _menu_box(self):
+        """The menu's top-left corner, row height and width in WINDOW pixels, placed as
+        hud.render places it (kept on screen)."""
+        s = self._menu_scale()
+        fw, fh = self.glfw.get_framebuffer_size(self.win)
+        ph = 12 + len(self.menu["items"]) * (self.MENU_SIZE + 5)
+        fx = min(max(self.menu["x"] * s, 0), max(fw - self.MENU_WIDTH, 0))
+        fy = min(max(self.menu["y"] * s, 0), max(fh - ph, 0))
+        return int(fx) / s, int(fy) / s, (self.MENU_SIZE + 5) / s, self.MENU_WIDTH / s, s
+
+    def _menu_hit(self, x, y):
+        if self.menu is None:
+            return None
+        mx, my, lh, mw, s = self._menu_box()
+        if not (mx <= x < mx + mw) or y < my + 7 / s:
+            return None
+        i = int((y - my - 7 / s) // lh)
+        items = self.menu["items"]
+        return i if 0 <= i < len(items) and items[i] is not None else None
 
     def _pick_node(self, x, y):
         sx, sy, ok = self._project([p for _n, p in self.node_points])
@@ -600,6 +765,8 @@ class Viewer:
         if action not in (self.glfw.PRESS, self.glfw.REPEAT):
             return
         g = self.glfw
+        if self.menu is not None and key != g.KEY_ESCAPE:
+            self.menu = None                             # a key closes the menu and does its own job
         o = self.opts
         relight = False
         if key == g.KEY_F:
@@ -612,7 +779,10 @@ class Viewer:
                 step = -1 if mods & g.MOD_SHIFT else 1
                 self.select(((self.selected if self.selected is not None else -1) + step) % n, tell_editor=True)
         elif key == g.KEY_ESCAPE:
-            self.select(None)
+            if self.menu is not None:
+                self.menu = None
+            else:
+                self.select(None)
         elif key == g.KEY_S:
             o["solo"] = not o["solo"]
             relight = True
@@ -770,6 +940,17 @@ class Viewer:
             bottom.add("loading %d texture%s..." % (len(self.tex_pending), "" if len(self.tex_pending) == 1 else "s"), hud.DIM)
         bottom.add(self.status, self.status_color)
         panels.append((bottom, "bl"))
+        if self.menu is not None:
+            m = hud.Panel(self.MENU_WIDTH, size=self.MENU_SIZE, bg=(26, 27, 36, 250), border=(93, 179, 240, 255))
+            for i, it in enumerate(self.menu["items"]):
+                if it is None:
+                    m.gap()
+                elif i == self.menu["hover"]:
+                    m.add(it[0], hud.ACCENT, bold=True)
+                else:
+                    m.add(it[0], hud.TEXT)
+            s = self._menu_scale()
+            panels.append((m, (self.menu["x"] * s, self.menu["y"] * s)))
         return hud.render((w, h), panels)
 
     def _detail_panel(self, v, L, w):

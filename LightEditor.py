@@ -1052,7 +1052,10 @@ class ResultsWindow(ctk.CTkToplevel):
             return
         target = self._get_target_path()
         base = target if (target is not None and target.is_dir()) else None
-        counts = {f: len(self._browse([f])) if self._browse else 0 for f in files}
+        counts = {}
+        for f in files:
+            rows = self._browse([f]) if self._browse else []
+            counts[f] = len(rows) if rows is not None else 0
         total = sum(counts.values())
         t.insert("", "end", iid="all", open=True,
                  text=f"All files  ({len(files)} file{'s' if len(files) != 1 else ''}, {total} lights)")
@@ -1094,6 +1097,8 @@ class ResultsWindow(ctk.CTkToplevel):
         if not sel or self._browse is None or sel[0] not in self._file_paths:
             return
         matches = self._browse(self._file_paths[sel[0]])
+        if matches is None:                       # the editor is busy changing the data
+            return
         name = self._files.item(sel[0], "text").split("  (")[0]
         n = len(matches)
         self.show_matches(matches, f"Browsing {name}: {n} light{'s' if n != 1 else ''}",
@@ -2080,8 +2085,9 @@ class LightPlacerApp(ctk.CTk):
         if self._results_win is not None and self._results_win.winfo_exists():
             self._results_win.refresh_files()   # the browse list shows what was just loaded
         if not self._viewer.running():     # warm start: the viewer reads the load order now, hidden
-            self._viewer.start(hidden=True)
-        self._viewer.send_dataset()        # the 3D viewer sees what was just loaded
+            self._viewer.start(hidden=True)                    # (start() sends the loaded files)
+        else:
+            self._viewer.send_dataset()    # the 3D viewer sees what was just loaded
         if self._viewer.running() and self._viewer.opened:   # ... and shows its first entry
             pick = self._first_entry_to_show()
             if pick is not None:
@@ -2208,8 +2214,12 @@ class LightPlacerApp(ctk.CTk):
                 browse=self._browse_matches)
         return self._results_win
 
-    def _browse_matches(self, files) -> list:
-        """Every light of the given files, as result rows (the browse list)."""
+    def _browse_matches(self, files) -> list | None:
+        """Every light of the given files, as result rows (the browse list); None while a
+        background task is changing the loaded data."""
+        if self._busy:
+            self._log("WARN", "Still working on the previous task — click the file again in a moment.")
+            return None
         out = []
         for f in files:
             data = self._loaded_data.get(f)

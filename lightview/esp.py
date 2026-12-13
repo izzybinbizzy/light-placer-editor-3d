@@ -27,7 +27,7 @@ LIGHT_SIG = b"LIGH"
 MODEL_SIGS = {b"STAT", b"MSTT", b"MISC", b"ACTI", b"FURN", b"CONT", b"DOOR", b"FLOR", b"TREE",
               b"WEAP", b"AMMO", b"BOOK", b"INGR", b"ALCH", b"SCRL", b"SLGM", b"KEYM", b"IDLM",
               b"TACT", b"ARTO", b"PROJ", b"EXPL", b"HAZD", b"ADDN", b"MOVS", b"BPTD", b"GRAS",
-              b"ARMO", b"ARMA", b"RFCT", b"LIGH", b"SPGD", b"TXST", b"LVLI", b"SCOL"}
+              b"ARMO", b"ARMA", b"RFCT", b"LIGH", b"SPGD", b"TXST", b"LVLI", b"SCOL", b"APPA"}
 WANTED = MODEL_SIGS | {LIGHT_SIG, b"LTEX"}
 
 FLAG_ESM = 0x1
@@ -59,7 +59,7 @@ LIGHT_FLAG_NAMES = [
     (LF_LINEAR, "Linear (CS)"),
 ]
 
-CACHE_VERSION = 4
+CACHE_VERSION = 5                # 5: apparatus (APPA) records read too
 
 
 def _zstr(b: bytes) -> str:

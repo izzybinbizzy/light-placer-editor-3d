@@ -95,6 +95,7 @@ CONTEXT_VERSION_MAJOR, CONTEXT_VERSION_MINOR, OPENGL_PROFILE, OPENGL_CORE_PROFIL
 OPENGL_FORWARD_COMPAT, SAMPLES, VISIBLE = 5, 6, 7
 RELEASE, PRESS, REPEAT = 0, 1, 2
 MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_BUTTON_MIDDLE = 0, 1, 2
+MOUSE_BUTTON_4, MOUSE_BUTTON_5 = 3, 4             # back / forward (GLFW's numbering)
 MOD_SHIFT, MOD_CONTROL, MOD_ALT = 1, 2, 4
 KEY_TAB, KEY_ESCAPE, KEY_PAGE_UP, KEY_PAGE_DOWN = 0x09, 0x1B, 0x21, 0x22
 KEY_UP, KEY_DOWN = 0x26, 0x28
@@ -109,6 +110,9 @@ WM_SIZE, WM_PAINT, WM_CLOSE, WM_ERASEBKGND = 0x0005, 0x000F, 0x0010, 0x0014
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0104, 0x0105
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0200, 0x0201, 0x0202
 WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL = 0x0204, 0x0205, 0x0207, 0x0208, 0x020A
+WM_XBUTTONDOWN, WM_XBUTTONUP = 0x020B, 0x020C
+WM_CAPTURECHANGED = 0x0215
+VK_MENU, VK_F10 = 0x12, 0x79
 WM_NULL = 0x0000
 PM_REMOVE = 0x0001
 QS_ALLINPUT = 0x04FF
@@ -126,6 +130,7 @@ class _Window:
     def __init__(self, width, height, title, visible):
         self.should_close = False
         self.callbacks = {}
+        self.held = set()                                 # mouse buttons down (the capture ends with the last)
         self._proc = WNDPROC(self._wndproc)           # kept alive with the window
         self.hinst = kernel32.GetModuleHandleW(None)
         self.cls = "LightPlacerViewerWindow"
@@ -179,15 +184,31 @@ class _Window:
                 y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
                 self._cb("cursor", float(x), float(y))
                 return 0
-            if msg in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN):
+            if msg in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN):
                 user32.SetCapture(hwnd)
-                b = {WM_LBUTTONDOWN: 0, WM_RBUTTONDOWN: 1, WM_MBUTTONDOWN: 2}[msg]
+                if msg == WM_XBUTTONDOWN:
+                    b = MOUSE_BUTTON_4 if (wparam >> 16) & 0xFFFF == 1 else MOUSE_BUTTON_5
+                else:
+                    b = {WM_LBUTTONDOWN: 0, WM_RBUTTONDOWN: 1, WM_MBUTTONDOWN: 2}[msg]
+                self.held.add(b)
                 self._cb("button", b, PRESS, self._mods())
-                return 0
-            if msg in (WM_LBUTTONUP, WM_RBUTTONUP, WM_MBUTTONUP):
-                user32.ReleaseCapture()
-                b = {WM_LBUTTONUP: 0, WM_RBUTTONUP: 1, WM_MBUTTONUP: 2}[msg]
+                return 1 if msg == WM_XBUTTONDOWN else 0
+            if msg in (WM_LBUTTONUP, WM_RBUTTONUP, WM_MBUTTONUP, WM_XBUTTONUP):
+                if msg == WM_XBUTTONUP:
+                    b = MOUSE_BUTTON_4 if (wparam >> 16) & 0xFFFF == 1 else MOUSE_BUTTON_5
+                else:
+                    b = {WM_LBUTTONUP: 0, WM_RBUTTONUP: 1, WM_MBUTTONUP: 2}[msg]
+                self.held.discard(b)
+                if not self.held:                     # another button still dragging keeps the capture
+                    user32.ReleaseCapture()
                 self._cb("button", b, RELEASE, self._mods())
+                return 1 if msg == WM_XBUTTONUP else 0
+            if msg == WM_CAPTURECHANGED:
+                # the capture was taken away (Alt+Tab, a system box): the buttons' releases will
+                # never come here, so every held button is released now and no drag sticks
+                for b in sorted(self.held):
+                    self._cb("button", b, RELEASE, self._mods())
+                self.held.clear()
                 return 0
             if msg == WM_MOUSEWHEEL:
                 delta = ctypes.c_short((wparam >> 16) & 0xFFFF).value
@@ -196,8 +217,12 @@ class _Window:
             if msg in (WM_KEYDOWN, WM_SYSKEYDOWN):
                 action = REPEAT if lparam & (1 << 30) else PRESS
                 self._cb("key", int(wparam), (lparam >> 16) & 0xFF, action, self._mods())
+                if int(wparam) in (VK_MENU, VK_F10):
+                    return 0                  # Alt is a mouse modifier here: no window-menu mode
             elif msg in (WM_KEYUP, WM_SYSKEYUP):
                 self._cb("key", int(wparam), (lparam >> 16) & 0xFF, RELEASE, self._mods())
+                if int(wparam) in (VK_MENU, VK_F10):
+                    return 0
             elif msg == WM_SIZE:
                 self._cb("size", lparam & 0xFFFF, (lparam >> 16) & 0xFFFF)
                 return 0
