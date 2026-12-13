@@ -403,9 +403,11 @@ class World:
         i0 = np.clip(np.floor(t).astype(int), 0, k - 2)
         f = (t - i0).astype(np.float32)
         a = a.astype(np.float32)
-        rows = a[i0] * (1 - f)[:, None, *([None] * (a.ndim - 2))] + a[i0 + 1] * f[:, None, *([None] * (a.ndim - 2))]
-        cols = rows[:, i0] * (1 - f)[None, :, *([None] * (a.ndim - 2))] + rows[:, i0 + 1] * f[None, :, *([None] * (a.ndim - 2))]
-        return cols
+        extra = (1,) * (a.ndim - 2)               # trailing channels, if any
+        fr = f.reshape((n, 1) + extra)
+        fc = f.reshape((1, n) + extra)
+        rows = a[i0] * (1 - fr) + a[i0 + 1] * fr
+        return rows[:, i0] * (1 - fc) + rows[:, i0 + 1] * fc
 
     def land_image(self, land: dict) -> np.ndarray:
         """A cell's ground painted as the game layers it: each quarter's base texture, its
@@ -434,15 +436,21 @@ class World:
         """What stands around placement `which` of the target in the game world, in the target's
         own space (the target at the origin, as the viewer draws it)."""
         pl = self.placements(progress)
-        hits = pl.find(t.form_key if t.kind == "form" else None, t.model)
-        out = {"count": len(hits), "which": 0, "groups": [], "where": "", "objects": 0, "ground": []}
+        # a form entry lights that form only; a model entry every form using the model
+        hits = pl.find(t.form_key, None) if t.kind == "form" else pl.find(None, t.model)
+        out = {"count": len(hits), "which": 0, "groups": [], "where": "", "objects": 0, "ground": [],
+               "scale": 1.0}
         if not len(hits):
             out["where"] = "not placed anywhere in the load order"
             return out
         which %= len(hits)
         out["which"] = which
         ref = hits[which]
-        inv = np.linalg.inv(refs.ref_matrix(ref["pos"], ref["rot"], ref["scale"]))
+        scale = float(ref["scale"])
+        if not np.isfinite(scale) or scale <= 1e-4:     # a damaged or zero scale: drawn at 1
+            scale = 1.0
+        out["scale"] = scale
+        inv = np.linalg.inv(refs.ref_matrix(ref["pos"], ref["rot"], scale))
         near = pl.around(ref, radius, limit)
         by_model: dict[str, list] = {}
         for r in near:
@@ -472,7 +480,8 @@ class World:
         out["where"] = "cell %s at (%.0f, %.0f, %.0f)" % (pl.describe_cell(ref), *(float(x) for x in ref["pos"]))
         return out
 
-    def build_view(self, t: Target, ref_scale: float = 1.0, only: list | None = None) -> View:
+    def build_view(self, t: Target, ref_scale: float = 1.0, only: list | None = None,
+                   ignore_scale: float = 1.0) -> View:
         """`only`: limit to these groups ((path, entry, light) or (path, entry, None) for a
         whole block); None = every group in every loaded file that attaches to it."""
         t = self.resolve(t)
@@ -512,7 +521,8 @@ class World:
                     allowed.add(tuple(o))
             uniq = [g for g in uniq if g in allowed or (g[0], g[1]) in blocks]
         lights, reports = [], []
-        settings = placer.Settings(self.lp_settings.radius_mult, self.lp_settings.fade_mult, ref_scale)
+        settings = placer.Settings(self.lp_settings.radius_mult, self.lp_settings.fade_mult, ref_scale,
+                                   ignore_scale)
         if scene_nif is not None:
             for g in uniq:
                 le = self.dataset.lights_entry(*g)

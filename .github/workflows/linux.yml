@@ -32,6 +32,8 @@ jobs:
           " "dist/Light Placer Editor 3D"
       - name: Load order under Proton and Wine MO2
         run: python "tests/linux paths.py"
+      - name: World reading (references, cells, ground, cache)
+        run: python "tests/refs test.py"
       - name: Smoke test
         run: xvfb-run -a -s "-screen 0 1600x1000x24" python "tests/linux smoke.py" "dist/Light Placer Editor 3D" pictures
       - uses: actions/upload-artifact@v4

@@ -27,7 +27,7 @@ LIGHT_SIG = b"LIGH"
 MODEL_SIGS = {b"STAT", b"MSTT", b"MISC", b"ACTI", b"FURN", b"CONT", b"DOOR", b"FLOR", b"TREE",
               b"WEAP", b"AMMO", b"BOOK", b"INGR", b"ALCH", b"SCRL", b"SLGM", b"KEYM", b"IDLM",
               b"TACT", b"ARTO", b"PROJ", b"EXPL", b"HAZD", b"ADDN", b"MOVS", b"BPTD", b"GRAS",
-              b"ARMO", b"ARMA", b"RFCT", b"LIGH", b"SPGD", b"TXST", b"LVLI"}
+              b"ARMO", b"ARMA", b"RFCT", b"LIGH", b"SPGD", b"TXST", b"LVLI", b"SCOL"}
 WANTED = MODEL_SIGS | {LIGHT_SIG, b"LTEX"}
 
 FLAG_ESM = 0x1
@@ -59,7 +59,7 @@ LIGHT_FLAG_NAMES = [
     (LF_LINEAR, "Linear (CS)"),
 ]
 
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 
 
 def _zstr(b: bytes) -> str:
@@ -142,7 +142,9 @@ def read_plugin(path: str) -> dict:
                 break
             gsize = struct.unpack_from("<I", gh, 4)[0]
             label = gh[8:12]
-            if label not in WANTED or gsize < 24:
+            if gsize < 24:            # a damaged group: nothing after it can be trusted
+                break
+            if label not in WANTED:
                 f.seek(gsize - 24, 1)
                 continue
             body = f.read(gsize - 24)
@@ -172,6 +174,13 @@ def read_plugin(path: str) -> dict:
 class _PluginCache:
     def __init__(self):
         self.path = os.path.join(cache_dir(), "plugin index v%d.pickle" % CACHE_VERSION)
+        for name in os.listdir(cache_dir()):      # older formats are never read again
+            if name.startswith("plugin index v") and name.endswith(".pickle") and \
+                    os.path.join(cache_dir(), name) != self.path:
+                try:
+                    os.remove(os.path.join(cache_dir(), name))
+                except OSError:
+                    pass
         self.lock = threading.Lock()
         self.data = None
         self.dirty = False

@@ -198,11 +198,24 @@ class Viewer:
         if self.world.records is None:
             return
         t0 = time.time()
-        v = self.world.build_view(target, only=only)
-        v.context = None
-        if self.opts.get("world") and v.nif is not None:
-            v.context = self.world.surroundings(v.target, self.opts.get("world_which", 0),
-                                                WORLD_RADIUS, WORLD_LIMIT, progress=self._progress)
+        ctx = None
+        if self.opts.get("world"):
+            # the placement first: a scaled reference changes how IgnoreScale lights are drawn
+            t = self.world.resolve(scene.Target(target.kind, target.text, model=target.model))
+            try:
+                if t.model is None and t.form_key is None:
+                    ctx = {"count": 0, "where": "not shown - %s" % (t.note or "no object to place"),
+                           "groups": [], "ground": [], "which": 0, "objects": 0, "scale": 1.0}
+                else:
+                    ctx = self.world.surroundings(t, self.opts.get("world_which", 0),
+                                                  WORLD_RADIUS, WORLD_LIMIT, progress=self._progress)
+            except Exception as e:          # the object itself is still shown without them
+                ctx = {"count": 0, "where": "could not be read (%s)" % e, "groups": [], "ground": [],
+                       "which": 0, "objects": 0, "scale": 1.0}
+                self.result_q.put(("log", traceback.format_exc()))
+        scale = ctx["scale"] if ctx else 1.0
+        v = self.world.build_view(target, only=only, ignore_scale=1.0 / scale)
+        v.context = ctx
         v.build_ms = (time.time() - t0) * 1000
         self.result_q.put(("view", v, keep_camera))
 
@@ -216,6 +229,9 @@ class Viewer:
         self.submit("source", dict(self.settings), json_path, self._source_gen)
 
     def show(self, path, entry, light, keep_camera=False, target_index=None):
+        if self.request is not None and (tuple(self.request[:2]) != (path, entry)
+                                         or (target_index is not None and target_index != self.target_index)):
+            self.opts["world_which"] = 0     # another object: its first placement
         self.request = (path, entry, light)
         self.targets = self.world.dataset.targets_of(path, entry)
         if target_index is not None:

@@ -117,6 +117,9 @@ class Settings:
     radius_mult: float = 1.0
     fade_mult: float = 1.0
     ref_scale: float = 1.0
+    # what an IgnoreScale light's radius / fade is multiplied by: 1 in game units; in a view
+    # drawn in the placed reference's own scale (SlopSkope's surroundings), 1 / that scale
+    ignore_scale: float = 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -336,7 +339,7 @@ def place_group(scene: NifFile, group_id: tuple, lights_entry: dict, records, se
         color_from = "LIGH"
     if ligh_flags & esp.LF_NEGATIVE:
         color = tuple(-x for x in color)
-    scale = 1.0 if pl.flag("IgnoreScale") else settings.ref_scale
+    scale = settings.ignore_scale if pl.flag("IgnoreScale") else settings.ref_scale
 
     def num(key):
         try:

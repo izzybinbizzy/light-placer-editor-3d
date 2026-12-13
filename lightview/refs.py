@@ -1,20 +1,22 @@
 """
 Where things stand in the game world: every placed object reference (REFR) of the load
-order, for SlopSkope's surroundings view.
+order, the exterior cells' grid spots, the worldspaces and the ground (LAND), for
+SlopSkope's surroundings view.
 
 Each plugin's CELL and WRLD groups are walked once; a REFR gives its base object (NAME),
 position and rotation (DATA: 3 floats each, rotation in radians) and scale (XSCL). The
 cell it belongs to is the label of its enclosing persistent / temporary children group,
 its worldspace the label of the enclosing world children group (0 = an interior).
-The load order is merged the way the engine does: the last plugin to define a reference
-wins it, and a deleted one is gone. Each plugin's table is cached on disk (keyed by
-size + time), so only the first read of a plugin is slow.
+The load order is merged the way the engine does: the last plugin to define a record
+wins it, and a deleted one is gone. Each plugin's tables are cached on disk, one file per
+plugin (its size, time and the format version stored inside), so only the first read of
+a plugin is slow and an edited plugin replaces its own cache file.
 """
 from __future__ import annotations
 
-import hashlib
 import math
 import os
+import re
 import struct
 import zlib
 
@@ -22,146 +24,161 @@ import numpy as np
 
 from .vfs import cache_dir
 
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 FLAG_DELETED = 0x20
 FLAG_DISABLED = 0x800
 FLAG_COMPRESSED = 0x40000
 GROUP_WORLD_CHILDREN = 1
 GROUP_CELL_PERSISTENT = 8
 GROUP_CELL_TEMPORARY = 9
-
-_LAND_DT = np.dtype([("land", "<u4"), ("cell", "<u4"), ("world", "<u4"), ("flags", "<u4"),
-                     ("at", "<u8")])      # the LAND record's place in the plugin, read when drawn
-_CELL_DT = np.dtype([("cell", "<u4"), ("x", "<i4"), ("y", "<i4")])
-CELL_SIZE = 4096.0          # an exterior cell is 4096 units square, its ground 33 x 33 heights
+WRLD_USE_LAND = 0x01            # PNAM: the worldspace takes its ground from its parent
+CELL_SIZE = 4096.0              # an exterior cell is 4096 units square, its ground 33 x 33 heights
+NAME_LEN = 64
 
 _DT = np.dtype([("ref", "<u4"), ("base", "<u4"), ("cell", "<u4"), ("world", "<u4"),
                 ("pos", "<f4", 3), ("rot", "<f4", 3), ("scale", "<f4"), ("flags", "<u4")])
+# every CELL: its grid spot (exteriors) and editor ID; xy = 0 for an interior
+_CELL_DT = np.dtype([("cell", "<u4"), ("x", "<i4"), ("y", "<i4"), ("xy", "u1"), ("edid", "S%d" % NAME_LEN)])
+# every LAND: its place in the plugin, read only when drawn
+_LAND_DT = np.dtype([("land", "<u4"), ("cell", "<u4"), ("world", "<u4"), ("flags", "<u4"), ("at", "<u8")])
+# every WRLD: its parent worldspace and what it takes from it
+_WRLD_DT = np.dtype([("world", "<u4"), ("parent", "<u4"), ("pflags", "<u2"), ("edid", "S%d" % NAME_LEN)])
+
+
+def _subs(data: bytes):
+    p, n = 0, len(data)
+    big = None
+    while p + 6 <= n:
+        sig = data[p:p + 4]
+        size = struct.unpack_from("<H", data, p + 4)[0]
+        p += 6
+        if big is not None:
+            size, big = big, None
+        if sig == b"XXXX":
+            big = struct.unpack_from("<I", data, p)[0] if size >= 4 else None
+            p += size
+            continue
+        yield sig, data[p:p + size]
+        p += size
+
+
+def _sub(data: bytes, want: bytes, need: int):
+    for sig, d in _subs(data):
+        if sig == want and len(d) >= need:
+            return d
+    return None
+
+
+def _name(d) -> bytes:
+    return (d or b"").split(b"\x00", 1)[0][:NAME_LEN]
+
+
+def _body(buf, body, size, flags):
+    data = buf[body:body + size]
+    if flags & FLAG_COMPRESSED:
+        try:
+            return zlib.decompress(data[4:])
+        except zlib.error:
+            return None
+    return data
 
 
 def _parse_refr(data: bytes):
     base = 0
     pos = rot = None
     scale = 1.0
-    p, n = 0, len(data)
-    while p + 6 <= n:
-        sig = data[p:p + 4]
-        size = struct.unpack_from("<H", data, p + 4)[0]
-        p += 6
-        if sig == b"NAME" and size >= 4:
-            base = struct.unpack_from("<I", data, p)[0]
-        elif sig == b"DATA" and size >= 24:
-            v = struct.unpack_from("<6f", data, p)
+    for sig, d in _subs(data):
+        if sig == b"NAME" and len(d) >= 4:
+            base = struct.unpack_from("<I", d)[0]
+        elif sig == b"DATA" and len(d) >= 24:
+            v = struct.unpack_from("<6f", d)
             pos, rot = v[:3], v[3:]
-        elif sig == b"XSCL" and size >= 4:
-            scale = struct.unpack_from("<f", data, p)[0]
-        p += size
+        elif sig == b"XSCL" and len(d) >= 4:
+            scale = struct.unpack_from("<f", d)[0]
     return base, pos, rot, scale
 
 
 def read_refs(path: str):
-    """(masters, every REFR, every exterior CELL's grid spot, every LAND's heights) of a plugin."""
-    rows, cells, lands = [], [], []
+    """(masters, REFRs, CELLs, LANDs, WRLDs) of one plugin."""
+    out = {"rows": [], "cells": [], "lands": [], "worlds": []}
     with open(path, "rb") as f:
         buf = f.read()
-    if buf[:4] != b"TES4":
+    if buf[:4] != b"TES4" or len(buf) < 24:
         raise ValueError("not a Skyrim plugin")
     hsize = struct.unpack_from("<I", buf, 4)[0]
-    masters = []
-    p, end = 24, 24 + hsize
-    while p + 6 <= end:
-        sig = buf[p:p + 4]
-        size = struct.unpack_from("<H", buf, p + 4)[0]
-        if sig == b"MAST":
-            masters.append(buf[p + 6:p + 6 + size].split(b"\x00", 1)[0].decode("cp1252", "replace"))
-        p += 6 + size
-    pos = end
+    masters = [_name(d).decode("cp1252", "replace") for s, d in _subs(buf[24:24 + hsize]) if s == b"MAST"]
+    pos = 24 + hsize
     n = len(buf)
-    # a stack of (group end, world, cell) while walking nested groups
     while pos + 24 <= n:
         if buf[pos:pos + 4] != b"GRUP":
             break
         gsize = struct.unpack_from("<I", buf, pos + 4)[0]
-        label = buf[pos + 8:pos + 12]
-        if label not in (b"CELL", b"WRLD"):
-            pos += gsize
-            continue
-        _walk(buf, pos + 24, pos + gsize, 0, 0, rows, cells, lands)
+        if gsize < 24:                   # a damaged group: nothing after it can be trusted
+            break
+        if buf[pos + 8:pos + 12] in (b"CELL", b"WRLD"):
+            _walk(buf, pos + 24, min(pos + gsize, n), 0, 0, out)
         pos += gsize
-    table = np.array(rows, dtype=_DT) if rows else np.zeros(0, dtype=_DT)
-    ctab = np.array(cells, dtype=_CELL_DT) if cells else np.zeros(0, dtype=_CELL_DT)
-    ltab = np.array(lands, dtype=_LAND_DT) if lands else np.zeros(0, dtype=_LAND_DT)
-    return masters, table, ctab, ltab
+    rows = np.array(out["rows"], dtype=_DT) if out["rows"] else np.zeros(0, dtype=_DT)
+    cells = np.array(out["cells"], dtype=_CELL_DT) if out["cells"] else np.zeros(0, dtype=_CELL_DT)
+    lands = np.array(out["lands"], dtype=_LAND_DT) if out["lands"] else np.zeros(0, dtype=_LAND_DT)
+    worlds = np.array(out["worlds"], dtype=_WRLD_DT) if out["worlds"] else np.zeros(0, dtype=_WRLD_DT)
+    return masters, rows, cells, lands, worlds
 
 
-def _walk(buf, pos, end, world, cell, rows, cells, lands):
+def _walk(buf, pos, end, world, cell, out):
     while pos + 24 <= end:
         sig = buf[pos:pos + 4]
         size = struct.unpack_from("<I", buf, pos + 4)[0]
         if sig == b"GRUP":
+            if size < 24:                # a damaged group: stop here rather than loop on it
+                return
             glabel, gtype = struct.unpack_from("<Ii", buf, pos + 8)
             w, c = world, cell
             if gtype == GROUP_WORLD_CHILDREN:
                 w = glabel
             elif gtype in (GROUP_CELL_PERSISTENT, GROUP_CELL_TEMPORARY):
                 c = glabel
-            _walk(buf, pos + 24, pos + size, w, c, rows, cells, lands)
+            _walk(buf, pos + 24, min(pos + size, end), w, c, out)
             pos += size
             continue
         flags, fid = struct.unpack_from("<II", buf, pos + 8)
         body = pos + 24
         pos = body + size
-        if sig == b"LAND" and world:
-            lands.append((fid, cell, world, flags, body - 24))
-            continue
-        if sig == b"CELL" and world:
-            data = buf[body:body + size]
-            if flags & FLAG_COMPRESSED:
-                try:
-                    data = zlib.decompress(data[4:])
-                except zlib.error:
-                    continue
-            xy = _sub(data, b"XCLC", 8)
-            if xy is not None:
-                cells.append((fid,) + struct.unpack_from("<ii", xy))
-            continue
-        if sig != b"REFR":
-            continue
-        if flags & FLAG_DELETED:
-            rows.append((fid, 0, cell, world, (0, 0, 0), (0, 0, 0), 1.0, flags))
-            continue
-        data = buf[body:body + size]
-        if flags & FLAG_COMPRESSED:
-            try:
-                data = zlib.decompress(data[4:])
-            except zlib.error:
+        if sig == b"REFR":
+            if flags & FLAG_DELETED:
+                out["rows"].append((fid, 0, cell, world, (0, 0, 0), (0, 0, 0), 1.0, flags))
                 continue
-        base, p, r, s = _parse_refr(data)
-        if p is None:
-            continue
-        rows.append((fid, base, cell, world, p, r, s, flags))
-
-
-def _sub(data: bytes, want: bytes, need: int):
-    p, n = 0, len(data)
-    while p + 6 <= n:
-        sig = data[p:p + 4]
-        size = struct.unpack_from("<H", data, p + 4)[0]
-        if sig == want and size >= need:
-            return data[p + 6:p + 6 + size]
-        p += 6 + size
-    return None
+            data = _body(buf, body, size, flags)
+            if data is None:
+                continue
+            base, p, r, s = _parse_refr(data)
+            if p is not None:
+                out["rows"].append((fid, base, cell, world, p, r, s, flags))
+        elif sig == b"LAND" and world:
+            out["lands"].append((fid, cell, world, flags, body - 24))
+        elif sig == b"CELL":
+            data = _body(buf, body, size, flags) or b""
+            xy = _sub(data, b"XCLC", 8) if world else None
+            x, y = struct.unpack_from("<ii", xy) if xy is not None else (0, 0)
+            out["cells"].append((fid, x, y, 1 if xy is not None else 0, _name(_sub(data, b"EDID", 1))))
+        elif sig == b"WRLD":
+            data = _body(buf, body, size, flags) or b""
+            parent = _sub(data, b"WNAM", 4)
+            pflags = _sub(data, b"PNAM", 2)
+            out["worlds"].append((fid, struct.unpack_from("<I", parent)[0] if parent else 0,
+                                  struct.unpack_from("<H", pflags)[0] if pflags else 0,
+                                  _name(_sub(data, b"EDID", 1))))
 
 
 def read_land(path: str, at: int) -> dict | None:
     """One LAND record, read from its plugin: heights (33 x 33), vertex colors (33 x 33 x 3 or
     None), each quadrant's base texture form (raw ids, 0 = the default) and its alpha layers
-    [(quadrant, layer, raw texture form, 17 x 17 opacity)]."""
+    [(quadrant, layer, raw texture form, 17 x 17 opacity)] in layer order."""
     try:
         with open(path, "rb") as f:
             f.seek(at)
             head = f.read(24)
-            if head[:4] != b"LAND":
+            if len(head) < 24 or head[:4] != b"LAND":
                 return None
             size, flags = struct.unpack_from("<II", head, 4)
             data = f.read(size)
@@ -174,65 +191,98 @@ def read_land(path: str, at: int) -> dict | None:
             return None
     out = {"heights": None, "colors": None, "base": [0, 0, 0, 0], "layers": []}
     layer = None
-    p, n = 0, len(data)
-    while p + 6 <= n:
-        sig = data[p:p + 4]
-        size = struct.unpack_from("<H", data, p + 4)[0]
-        d = data[p + 6:p + 6 + size]
-        p += 6 + size
-        if sig == b"VHGT" and size >= 4 + 33 * 33:
+    for sig, d in _subs(data):
+        if sig == b"VHGT" and len(d) >= 4 + 33 * 33:
             out["heights"] = heights(struct.unpack_from("<f", d)[0], np.frombuffer(d, np.int8, 33 * 33, 4))
-        elif sig == b"VCLR" and size >= 33 * 33 * 3:
+        elif sig == b"VCLR" and len(d) >= 33 * 33 * 3:
             out["colors"] = np.frombuffer(d, np.uint8, 33 * 33 * 3).reshape(33, 33, 3)
-        elif sig == b"BTXT" and size >= 8:
+        elif sig == b"BTXT" and len(d) >= 8:
             tex, quad = struct.unpack_from("<IB", d)
             if quad < 4:
                 out["base"][quad] = tex
             layer = None
-        elif sig == b"ATXT" and size >= 8:
+        elif sig == b"ATXT" and len(d) >= 8:
             tex, quad, _pad, lay = struct.unpack_from("<IBBH", d)
-            layer = [quad, lay, tex, np.zeros((17, 17), np.float32)]
-            if quad < 4:
+            layer = [quad, lay, tex, np.zeros((17, 17), np.float32)] if quad < 4 else None
+            if layer is not None:
                 out["layers"].append(layer)
         elif sig == b"VTXT" and layer is not None:
-            for k in range(size // 8):
-                pos, _pad, op = struct.unpack_from("<HHf", d, k * 8)
-                if pos < 289:
-                    layer[3][pos // 17, pos % 17] = op
+            for k in range(len(d) // 8):
+                p, _pad, op = struct.unpack_from("<HHf", d, k * 8)
+                if p < 289 and math.isfinite(op):
+                    layer[3][p // 17, p % 17] = op
     out["layers"].sort(key=lambda L: (L[0], L[1]))
     return out
 
 
 def heights(offset: float, deltas: np.ndarray) -> np.ndarray:
-    """A LAND's 33 x 33 ground heights in game units (row = y, column = x): VHGT's offset, then
-    each row's first delta adds to the running start and the rest add along the row, all x 8."""
+    """A LAND's 33 x 33 ground heights in game units (row = y south to north, column = x west
+    to east): VHGT's offset, then each row's first delta adds to the running start and the rest
+    add along the row, all x 8."""
     d = deltas.reshape(33, 33).astype(np.float64)
     starts = offset + np.cumsum(d[:, 0])
     rows = starts[:, None] + np.cumsum(np.c_[np.zeros(33), d[:, 1:]], axis=1)
     return rows * 8.0
 
 
+def _cache_folder() -> str:
+    d = os.path.join(cache_dir(), "refs v%d" % CACHE_VERSION)
+    if not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
+        _drop_old_caches()
+    return d
+
+
+def _drop_old_caches():
+    """Older formats' cache files are never read again: remove them (they are only ours)."""
+    root = cache_dir()
+    for name in os.listdir(root):
+        p = os.path.join(root, name)
+        if name == "refs" or (name.startswith("refs v") and name != "refs v%d" % CACHE_VERSION):
+            if os.path.isdir(p):
+                for f in os.listdir(p):
+                    if f.endswith(".npz"):
+                        try:
+                            os.remove(os.path.join(p, f))
+                        except OSError:
+                            pass
+                try:
+                    os.rmdir(p)
+                except OSError:
+                    pass
+
+
+def _cache_name(path: str) -> str:
+    """One cache file per plugin path: its name readable, its full path folded in by CRC."""
+    full = os.path.abspath(path).lower()
+    stem = re.sub(r"[^a-z0-9.]+", " ", os.path.basename(full)).strip()[:60]
+    return "%s %08x.npz" % (stem, zlib.crc32(full.encode("utf-8")))
+
+
 def _cached(path: str):
     st = os.stat(path)
-    key = hashlib.sha1(("%s|%d|%d|%d" % (os.path.abspath(path).lower(), st.st_size, st.st_mtime_ns,
-                                          CACHE_VERSION)).encode("utf-8")).hexdigest()[:20]
-    d = os.path.join(cache_dir(), "refs")
-    os.makedirs(d, exist_ok=True)
-    f = os.path.join(d, key + ".npz")
+    stamp = np.array([st.st_size, st.st_mtime_ns, CACHE_VERSION], np.int64)
+    f = os.path.join(_cache_folder(), _cache_name(path))
     if os.path.isfile(f):
         try:
-            z = np.load(f, allow_pickle=False)
-            return [str(x) for x in z["masters"]], z["table"], z["cells"], z["lands"]
+            with np.load(f, allow_pickle=False) as z:
+                if np.array_equal(z["stamp"], stamp):
+                    return ([str(x) for x in z["masters"]], z["refs"], z["cells"], z["lands"], z["worlds"])
         except (OSError, ValueError, KeyError):
             pass
-    masters, table, cells, lands = read_refs(path)
-    tmp = f + ".tmp.npz"
+    tables = read_refs(path)
+    masters, rows, cells, lands, worlds = tables
+    tmp = f[:-4] + " tmp.npz"
     try:
-        np.savez(tmp, masters=np.array(masters, dtype=str), table=table, cells=cells, lands=lands)
+        np.savez(tmp, stamp=stamp, masters=np.array(masters, dtype=str), refs=rows, cells=cells,
+                 lands=lands, worlds=worlds)
         os.replace(tmp, f)
     except OSError:
-        pass
-    return masters, table, cells, lands
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return tables
 
 
 class Placements:
@@ -242,8 +292,9 @@ class Placements:
         order = [p.lower() for p in source.plugins]
         self.order = order
         self.index = {p: i for i, p in enumerate(order)}
-        parts, cparts, lparts = [], [], []
+        self.records = records
         self.masters, self.paths = {}, {}
+        parts, cparts, lparts, wparts = [], [], [], []
         total = len(source.plugins)
         for i, name in enumerate(source.plugins):
             if progress and (i % 10 == 0 or i == total - 1):
@@ -252,31 +303,30 @@ class Placements:
             if not path:
                 continue
             try:
-                masters, t, ct, lt = _cached(path)
+                masters, t, ct, lt, wt = _cached(path)
             except (OSError, ValueError, struct.error):
                 continue
             own = self.index[name.lower()]
+            self.masters[own] = [m.lower() for m in masters]
+            self.paths[own] = path
             mi = np.array([self.index.get(m.lower(), -1) for m in masters] + [own], np.int64)
 
-            def glob(raw):
-                hi = (raw >> 24).astype(np.int64)
-                hi = np.minimum(hi, len(masters))
+            def glob(raw, mi=mi, nm=len(masters)):
+                hi = np.minimum((raw >> 24).astype(np.int64), nm)
                 return (mi[hi] << 24) | (raw & 0xFFFFFF).astype(np.int64)
 
-            g = np.zeros(len(t), dtype=[("key", "<i8"), ("base", "<i8"), ("cell", "<i8"), ("world", "<i8"),
-                                        ("pos", "<f4", 3), ("rot", "<f4", 3), ("scale", "<f4"),
-                                        ("flags", "<u4"), ("order", "<i4")])
-            g["key"] = glob(t["ref"])
-            g["base"] = glob(t["base"])
-            g["cell"] = glob(t["cell"])
-            g["world"] = np.where(t["world"] == 0, -1, glob(t["world"]))
-            g["pos"], g["rot"], g["scale"], g["flags"] = t["pos"], t["rot"], t["scale"], t["flags"]
-            g["order"] = own
-            if len(g):
+            if len(t):
+                g = np.zeros(len(t), dtype=[("key", "<i8"), ("base", "<i8"), ("cell", "<i8"), ("world", "<i8"),
+                                            ("pos", "<f4", 3), ("rot", "<f4", 3), ("scale", "<f4"),
+                                            ("flags", "<u4")])
+                g["key"], g["base"], g["cell"] = glob(t["ref"]), glob(t["base"]), glob(t["cell"])
+                g["world"] = np.where(t["world"] == 0, -1, glob(t["world"]))
+                g["pos"], g["rot"], g["scale"], g["flags"] = t["pos"], t["rot"], t["scale"], t["flags"]
                 parts.append(g)
             if len(ct):
-                c = np.zeros(len(ct), dtype=[("cell", "<i8"), ("x", "<i4"), ("y", "<i4")])
-                c["cell"], c["x"], c["y"] = glob(ct["cell"]), ct["x"], ct["y"]
+                c = np.zeros(len(ct), dtype=[("cell", "<i8"), ("x", "<i4"), ("y", "<i4"), ("xy", "u1"),
+                                             ("edid", "S%d" % NAME_LEN)])
+                c["cell"], c["x"], c["y"], c["xy"], c["edid"] = glob(ct["cell"]), ct["x"], ct["y"], ct["xy"], ct["edid"]
                 cparts.append(c)
             if len(lt):
                 lg = np.zeros(len(lt), dtype=[("land", "<i8"), ("cell", "<i8"), ("world", "<i8"), ("flags", "<u4"),
@@ -284,26 +334,38 @@ class Placements:
                 lg["land"], lg["cell"], lg["world"] = glob(lt["land"]), glob(lt["cell"]), glob(lt["world"])
                 lg["flags"], lg["at"], lg["order"] = lt["flags"], lt["at"], own
                 lparts.append(lg)
-            self.masters[own] = [m.lower() for m in masters]
-            self.paths[own] = path
+            if len(wt):
+                wg = np.zeros(len(wt), dtype=[("world", "<i8"), ("parent", "<i8"), ("pflags", "<u2"),
+                                              ("edid", "S%d" % NAME_LEN)])
+                wg["world"] = glob(wt["world"])
+                wg["parent"] = np.where(wt["parent"] == 0, -1, glob(wt["parent"]))
+                wg["pflags"], wg["edid"] = wt["pflags"], wt["edid"]
+                wparts.append(wg)
         if parts:
-            allr = np.concatenate(parts)
-            # the last plugin in the load order wins each reference
-            rev = allr[::-1]
-            _u, first = np.unique(rev["key"], return_index=True)
+            rev = np.concatenate(parts)[::-1]
+            _u, first = np.unique(rev["key"], return_index=True)    # the last plugin wins each one
             allr = rev[first]
-            allr = allr[(allr["flags"] & FLAG_DELETED) == 0]
-            allr = allr[(allr["key"] >> 24) >= 0]
+            allr = allr[((allr["flags"] & FLAG_DELETED) == 0) & ((allr["key"] >> 24) >= 0)]
         else:
-            allr = np.zeros(0)
+            allr = np.zeros(0, dtype=[("key", "<i8"), ("base", "<i8"), ("cell", "<i8"), ("world", "<i8"),
+                                      ("pos", "<f4", 3), ("rot", "<f4", 3), ("scale", "<f4"), ("flags", "<u4")])
         self.refs = allr
-        self.records = records
-        # the ground: each exterior cell's grid spot (last plugin wins), each LAND's heights
-        self.cell_xy = {}
+        # cells and worldspaces: later plugins override earlier ones
+        self.cell_xy, self.cell_name = {}, {}
         for c in cparts:
-            for cell, x, y in zip(c["cell"].tolist(), c["x"].tolist(), c["y"].tolist()):
-                self.cell_xy[cell] = (x, y)
+            for cell, x, y, has, edid in zip(c["cell"].tolist(), c["x"].tolist(), c["y"].tolist(),
+                                             c["xy"].tolist(), c["edid"].tolist()):
+                if has:
+                    self.cell_xy[cell] = (x, y)
+                if edid:
+                    self.cell_name[cell] = edid.decode("cp1252", "replace")
+        self.worlds = {}            # world -> (parent or -1, parent flags, editor ID)
+        for w in wparts:
+            for world, parent, pf, edid in zip(w["world"].tolist(), w["parent"].tolist(),
+                                               w["pflags"].tolist(), w["edid"].tolist()):
+                self.worlds[world] = (parent, pf, edid.decode("cp1252", "replace"))
         self.ground = {}            # (world, x, y) -> (plugin index, record place)
+        self.worlds_with_land = set()
         if lparts:
             la = np.concatenate(lparts)[::-1]
             _u, first = np.unique(la["land"], return_index=True)
@@ -313,6 +375,8 @@ class Placements:
                 xy = self.cell_xy.get(int(row["cell"]))
                 if xy is not None:
                     self.ground[(int(row["world"]), xy[0], xy[1])] = (int(row["order"]), int(row["at"]))
+                    self.worlds_with_land.add(int(row["world"]))
+        self._by_model = None
 
     def form_int(self, key) -> int | None:
         i = self.index.get(key[0])
@@ -323,7 +387,8 @@ class Placements:
         return (self.order[i], int(v) & 0xFFFFFF) if 0 <= i < len(self.order) else None
 
     def find(self, form_key=None, model=None) -> np.ndarray:
-        """Rows that place the target: its form, or any form whose model is `model`."""
+        """Rows that place the target: its form (a form entry), or any form whose model is
+        `model` (a model entry - Light Placer matches the record's model path)."""
         if not len(self.refs):
             return self.refs
         bases = set()
@@ -332,7 +397,7 @@ class Placements:
             if v is not None:
                 bases.add(v)
         if model:
-            if getattr(self, "_by_model", None) is None:      # model -> forms, built once
+            if self._by_model is None:                       # model -> forms, built once
                 self._by_model = {}
                 for k, rec in self.records.records.items():
                     m = rec.get("model")
@@ -347,9 +412,10 @@ class Placements:
         return hit[np.lexsort((hit["key"], (hit["flags"] & FLAG_DISABLED) != 0))]
 
     def around(self, ref, radius: float, limit: int) -> np.ndarray:
-        """References near `ref`: its own cell (an interior) or its worldspace, nearest first."""
+        """References near `ref`: its own cell (an interior) or its worldspace, nearest first;
+        objects a quest turns on later are left out."""
         r = self.refs
-        r = r[(r["flags"] & FLAG_DISABLED) == 0]     # off until a quest turns it on: not shown
+        r = r[(r["flags"] & FLAG_DISABLED) == 0]
         if int(ref["world"]) < 0:
             near = r[(r["world"] < 0) & (r["cell"] == ref["cell"])]
         else:
@@ -359,17 +425,30 @@ class Placements:
         d = np.linalg.norm(near["pos"] - ref["pos"], axis=1)
         keep = (d <= radius) & (near["key"] != ref["key"])
         near, d = near[keep], d[keep]
-        return near[np.argsort(d)][:limit]
+        return near[np.argsort(d, kind="stable")][:limit]
+
+    def ground_world(self, world: int) -> int:
+        """The worldspace whose LAND draws `world`'s ground: its own, or up its parents while
+        a parent link says 'use land data' (or the child has no ground of its own)."""
+        seen = set()
+        w = world
+        while w not in seen:
+            seen.add(w)
+            parent, pflags, _n = self.worlds.get(w, (-1, 0, ""))
+            if parent < 0 or (w in self.worlds_with_land and not pflags & WRLD_USE_LAND):
+                return w
+            w = parent
+        return world
 
     def describe_cell(self, ref) -> str:
-        ck = self.form_key(int(ref["cell"]))
-        rec = self.records.records.get(ck) if ck else None
-        name = (rec or {}).get("edid") or ("%06X" % ck[1] if ck else "?")
+        cell = int(ref["cell"])
+        ck = self.form_key(cell)
+        name = self.cell_name.get(cell) or ("%06X" % ck[1] if ck else "?")
         if int(ref["world"]) >= 0:
-            wk = self.form_key(int(ref["world"]))
-            wrec = self.records.records.get(wk) if wk else None
-            wname = (wrec or {}).get("edid") or "worldspace"
-            return "%s, %s" % (wname, name)
+            wname = self.worlds.get(int(ref["world"]), (-1, 0, ""))[2] or "worldspace"
+            xy = self.cell_xy.get(cell)
+            spot = " (%d, %d)" % xy if xy else ""
+            return "%s, %s%s" % (wname, name, spot)
         return name
 
 
@@ -396,6 +475,7 @@ def ground_cells(placements, ref, radius: float) -> list:
     w = int(ref["world"])
     if w < 0:
         return []
+    gw = placements.ground_world(w)
     px, py = float(ref["pos"][0]), float(ref["pos"][1])
     x0, x1 = int(np.floor((px - radius) / CELL_SIZE)), int(np.floor((px + radius) / CELL_SIZE))
     y0, y1 = int(np.floor((py - radius) / CELL_SIZE)), int(np.floor((py + radius) / CELL_SIZE))
@@ -406,7 +486,8 @@ def ground_cells(placements, ref, radius: float) -> list:
     out = []
     for cx in range(x0, x1 + 1):
         for cy in range(y0, y1 + 1):
-            g = placements.ground.get((w, cx, cy))
+            key = (w, cx, cy) if (w, cx, cy) in placements.ground else (gw, cx, cy)
+            g = placements.ground.get(key)
             if g is None:
                 continue
             order, at = g
@@ -429,7 +510,7 @@ def ground_cells(placements, ref, radius: float) -> list:
                 return (masters[mi] if mi < len(masters) else own, raw & 0xFFFFFF)
 
             land["resolve"] = resolve
-            out.append({"key": (w, cx, cy),
+            out.append({"key": key,
                         "pos": np.c_[(gx + cx * CELL_SIZE).ravel(), (gy + cy * CELL_SIZE).ravel(), h.ravel()],
                         "nrm": n.reshape(-1, 3), "uv": uv, "idx": _cell_indices(), "land": land})
     return out

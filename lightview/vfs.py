@@ -35,7 +35,10 @@ DEFAULT_ARCHIVES_2 = ["Skyrim - Voices_en0.bsa", "Skyrim - Textures0.bsa", "Skyr
 
 
 def cache_dir() -> str:
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    else:                                   # Linux: the user's cache folder, not the home folder
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
     d = os.path.join(base, "LightPlacerViewer")
     os.makedirs(d, exist_ok=True)
     return d
@@ -123,7 +126,7 @@ def read_mo2_ini(ini_path: str) -> dict:
     def norm(v):
         return v.replace("/", "\\") if os.name == "nt" else _host_path(v, prefix)
 
-    base = norm(vals.get("base_directory", "")) or os.path.dirname(ini_path)
+    base = norm(vals.get("base_directory", "")) or norm(os.path.dirname(ini_path))
 
     def sub(key, default):
         v = vals.get(key, "")
