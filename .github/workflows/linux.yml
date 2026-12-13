@@ -34,6 +34,8 @@ jobs:
           for size, name in rows[:45]:
               print(size, name)
           " "dist/Light Placer Editor 3D"
+      - name: Load order under Proton and Wine MO2
+        run: python "tests/linux paths.py"
       - name: Smoke test
         run: xvfb-run -a -s "-screen 0 1600x1000x24" python "tests/linux smoke.py" "dist/Light Placer Editor 3D" pictures
       - uses: actions/upload-artifact@v4

@@ -41,6 +41,65 @@ def cache_dir() -> str:
     return d
 
 
+SKYRIM_SE_APPID = "489830"
+
+
+def _wine_prefix_of(path: str) -> str | None:
+    """The Wine / Proton prefix (the folder holding drive_c) a Linux path sits in."""
+    p = os.path.abspath(path)
+    while True:
+        if os.path.isdir(os.path.join(p, "drive_c")):
+            return p
+        nxt = os.path.dirname(p)
+        if nxt == p:
+            return None
+        p = nxt
+
+
+def _host_path(p: str, prefix: str | None = None) -> str:
+    """A path MO2 wrote, as this system opens it. On Windows unchanged; under Wine
+    'Z:\\home\\x' is '/home/x' and another drive letter is that prefix's dosdevices link."""
+    if not p or os.name == "nt":
+        return p
+    m = re.match(r"^([A-Za-z]):[\\/]*(.*)$", p)
+    if not m:
+        return p.replace("\\", "/")
+    drive, rest = m.group(1).lower(), m.group(2).replace("\\", "/")
+    if drive == "z":
+        return "/" + rest
+    if prefix:
+        dev = os.path.join(prefix, "dosdevices", drive + ":")
+        root = os.path.realpath(dev) if os.path.exists(dev) else os.path.join(prefix, "drive_" + drive)
+        return os.path.join(root, rest)
+    return p.replace("\\", "/")
+
+
+def _game_user_dirs(game_dir: str, near: str | None = None) -> tuple[str, str]:
+    """Where Skyrim keeps Plugins.txt / loadorder.txt and its INIs: on Windows
+    %LOCALAPPDATA% and Documents; on Linux inside the game's Proton prefix
+    (steamapps/compatdata/489830/pfx) or the Wine prefix MO2 runs in."""
+    if os.name == "nt":
+        return (os.path.join(os.environ.get("LOCALAPPDATA", ""), "Skyrim Special Edition"),
+                os.path.join(os.path.expanduser("~"), "Documents", "My Games", "Skyrim Special Edition"))
+    prefixes = []
+    if game_dir:
+        steamapps = os.path.dirname(os.path.dirname(os.path.abspath(game_dir.rstrip("/"))))
+        prefixes.append(os.path.join(steamapps, "compatdata", SKYRIM_SE_APPID, "pfx"))
+    if near:
+        pre = _wine_prefix_of(near)
+        if pre:
+            prefixes.append(pre)
+    for pre in prefixes:
+        users = os.path.join(pre, "drive_c", "users")
+        if not os.path.isdir(users):
+            continue
+        for u in ["steamuser"] + sorted(os.listdir(users)):
+            local = os.path.join(users, u, "AppData", "Local", "Skyrim Special Edition")
+            if os.path.isdir(local):
+                return local, os.path.join(users, u, "Documents", "My Games", "Skyrim Special Edition")
+    return "", ""
+
+
 def _ini_value(raw: str) -> str:
     """MO2 writes paths as @ByteArray(...) with doubled backslashes."""
     raw = raw.strip()
@@ -59,14 +118,18 @@ def read_mo2_ini(ini_path: str) -> dict:
                 k = k.strip()
                 if k not in vals:
                     vals[k] = _ini_value(v)
-    base = vals.get("base_directory") or os.path.dirname(ini_path)
-    base = base.replace("/", "\\")
+    prefix = None if os.name == "nt" else _wine_prefix_of(ini_path)
+
+    def norm(v):
+        return v.replace("/", "\\") if os.name == "nt" else _host_path(v, prefix)
+
+    base = norm(vals.get("base_directory", "")) or os.path.dirname(ini_path)
 
     def sub(key, default):
-        v = vals.get(key, "").replace("/", "\\")
+        v = vals.get(key, "")
         if not v:
-            v = default
-        return v.replace("%BASE_DIR%", base)
+            return default
+        return norm(v).replace("%BASE_DIR%", base)
 
     return {
         "ini": ini_path,
@@ -74,7 +137,7 @@ def read_mo2_ini(ini_path: str) -> dict:
         "mods": sub("mod_directory", os.path.join(base, "mods")),
         "profiles": sub("profiles_directory", os.path.join(base, "profiles")),
         "overwrite": sub("overwrite_directory", os.path.join(base, "overwrite")),
-        "game": vals.get("gamePath", "").replace("/", "\\"),
+        "game": norm(vals.get("gamePath", "")),
         "profile": vals.get("selected_profile", ""),
         "game_name": vals.get("gameName", ""),
     }
@@ -444,7 +507,7 @@ def from_mo2(ini_path: str, profile: str | None = None) -> DataSource:
     for ln in _read_lines(os.path.join(pdir, "settings.ini")):
         if ln.lower().replace(" ", "").startswith("localsettings=true"):
             local_ini = True
-    docs = os.path.join(os.path.expanduser("~"), "Documents", "My Games", "Skyrim Special Edition")
+    docs = _game_user_dirs(info["game"], ini_path)[1]
     inis = ([os.path.join(pdir, "skyrim.ini"), os.path.join(pdir, "skyrimcustom.ini")] if local_ini
             else [os.path.join(docs, "Skyrim.ini"), os.path.join(docs, "SkyrimCustom.ini")])
     a1, a2 = _archive_lists(inis)
@@ -466,10 +529,9 @@ def from_data_folder(data_dir: str) -> DataSource:
 
     game_dir = os.path.dirname(data_dir.rstrip("\\/"))
     find_plugin.ccc = [ln.strip() for ln in _read_lines(os.path.join(game_dir, "Skyrim.ccc")) if ln.strip()]
-    la = os.environ.get("LOCALAPPDATA", "")
-    plugins = _load_order(os.path.join(la, "Skyrim Special Edition", "Plugins.txt"),
-                          os.path.join(la, "Skyrim Special Edition", "loadorder.txt"), find_plugin)
-    docs = os.path.join(os.path.expanduser("~"), "Documents", "My Games", "Skyrim Special Edition")
+    local, docs = _game_user_dirs(game_dir)
+    plugins = _load_order(os.path.join(local, "Plugins.txt"),
+                          os.path.join(local, "loadorder.txt"), find_plugin)
     a1, a2 = _archive_lists([os.path.join(docs, "Skyrim.ini"), os.path.join(docs, "SkyrimCustom.ini")])
     ds = DataSource("Data folder %s" % data_dir, roots, a1 + a2 + _archives_for_plugins(plugins), plugins)
     ds._caches = probe._caches
