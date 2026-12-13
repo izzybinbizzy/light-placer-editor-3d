@@ -331,7 +331,10 @@ class World:
             res = (None, "", "mesh not found: %s" % mp)
         else:
             try:
-                res = (nif.read_nif(data, mp), "%s (%s)" % (origin.where, origin.kind), "")
+                parsed = nif.read_nif(data, mp)
+                from . import gfx                      # vertex buffers built here, on the worker
+                gfx.prepare_vertex_data(parsed)
+                res = (parsed, "%s (%s)" % (origin.where, origin.kind), "")
             except (nif.NifError, Exception) as e:     # a broken mesh must not stop the viewer
                 res = (None, origin.where, "could not read %s: %s" % (mp, e))
         with self._cache_lock:
@@ -448,6 +451,20 @@ class World:
         rgba[:, :, 3] = 255
         return rgba
 
+    def entries_for_object(self, base_key, model) -> list:
+        """The loaded Light Placer groups that attach to a placed object: by its form, then by its model."""
+        groups = []
+        if base_key is not None and self.records is not None:
+            groups.extend(self.dataset.groups_for_form(base_key, self.records))
+        if model:
+            groups.extend(self.dataset.groups_for_model(model))
+        seen, out = set(), []
+        for g in groups:
+            if g not in seen:
+                seen.add(g)
+                out.append(g)
+        return out
+
     def filter_forms(self, path, ei, li=None) -> tuple:
         """The whiteList / blackList forms of an entry's lights (one light when li is given),
         as form keys."""
@@ -469,7 +486,7 @@ class World:
         return white, black
 
     def surroundings(self, t: Target, which: int, radius: float, limit: int, progress=None,
-                     white=(), black=()) -> dict:
+                     white=(), black=(), prefer_key=None) -> dict:
         """What stands around placement `which` of the target in the game world, in the target's
         own space (the target at the origin, as the viewer draws it). Placements the light's
         whiteList names (the reference, its cell or its worldspace) come first, blacklisted
@@ -486,17 +503,30 @@ class World:
                 a = np.array(ints, np.int64)
                 return np.isin(hits["key"], a) | np.isin(hits["cell"], a) | np.isin(hits["world"], a)
             w, b = mark(white), mark(black)
-            rank = np.where(b, 2, np.where(w, 0, 1 if white else 0))
+            removed = refs._is_udr(hits)
+            # the places the whiteList names come first even when a plugin removed them (the HUD says so);
+            # only the ones still in the game count as getting the light
+            rank = np.where(w & ~b, 0, np.where(b | removed, 2, 1 if white else 0))
             hits = hits[np.argsort(rank, kind="stable")]
-            listed = int((w & ~b).sum()) if white else 0
+            listed = int((w & ~b & ~removed).sum()) if white else 0
         out = {"count": len(hits), "which": 0, "groups": [], "where": "", "objects": 0, "ground": [],
                "scale": 1.0, "listed": listed, "white": bool(white)}
         if not len(hits):
             out["where"] = "not placed anywhere in the load order"
             return out
+        if prefer_key is not None:                    # a placement clicked in the viewer: exactly that one
+            at = np.nonzero(hits["key"] == prefer_key)[0]
+            if len(at):
+                which = int(at[0])
         which %= len(hits)
         out["which"] = which
         ref = hits[which]
+        gone = pl.removed_by(ref)
+        if gone is not None:
+            by, prior = gone
+            out["removed"] = by
+            if prior is not None:
+                ref = prior                            # where it stood before the removal
         scale = float(ref["scale"])
         if not np.isfinite(scale) or scale <= 1e-4:     # a damaged or zero scale: drawn at 1
             scale = 1.0
@@ -509,12 +539,14 @@ class World:
             model, _rec, _note = self.records.model_for(bk) if bk else (None, None, "")
             if not model or "marker" in model.lower():
                 continue
-            by_model.setdefault(model, []).append(inv @ refs.ref_matrix(r["pos"], r["rot"], r["scale"]))
+            entry = by_model.setdefault(model, ([], []))
+            entry[0].append(inv @ refs.ref_matrix(r["pos"], r["rot"], r["scale"]))
+            entry[1].append((int(r["key"]), bk, model))      # what a click on this copy names
         n = 0
-        for model, mats in by_model.items():
+        for model, (mats, infos) in by_model.items():
             nf, _origin, err = self.load_nif(model)
             if nf is not None:
-                out["groups"].append((nf, mats))
+                out["groups"].append((nf, mats, infos))
                 n += len(mats)
         out["objects"] = n
         out["ground"] = []
@@ -528,9 +560,16 @@ class World:
                     cache.pop(next(iter(cache)))
                 cache[key] = img
             out["ground"].append((c["pos"], c["nrm"], c["uv"], c["idx"], inv, key, img))
-        out["where"] = "cell %s at (%.0f, %.0f, %.0f)%s" % (
-            pl.describe_cell(ref), *(float(x) for x in ref["pos"]),
-            " - starts disabled (a quest turns it on), shown with its set" if int(ref["flags"]) & refs.FLAG_DISABLED else "")
+        note = ""
+        if gone is not None:
+            def shown(low):                            # the plugin's own file name, as the load order spells it
+                return self.records.plugin_info.get(low, {}).get("name", low) if self.records else low
+            note = (" - REMOVED in game by %s (disabled and moved under the world, xEdit's way of deleting): the game "
+                    "draws nothing here and Light Placer places no light; shown where %s placed it" % (
+                        shown(gone[0]), shown(pl.order[int(ref["src"])]) if gone[1] is not None else "the removal left it"))
+        elif int(ref["flags"]) & refs.FLAG_DISABLED:
+            note = " - starts disabled (a quest turns it on)"
+        out["where"] = "cell %s at (%.0f, %.0f, %.0f)%s" % (pl.describe_cell(ref), *(float(x) for x in ref["pos"]), note)
         return out
 
     def build_view(self, t: Target, ref_scale: float = 1.0, only: list | None = None,

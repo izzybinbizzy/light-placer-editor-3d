@@ -36,7 +36,8 @@ WORLD_LIMIT = 600            # at most this many objects, nearest first
 
 KEYS_HELP = [
     "Left drag: orbit   Right / middle drag: pan   Wheel or Ctrl+right drag: zoom   Click a light: select it (Esc: none)",
-    "Double-click: zoom in on that spot   Middle click: center on that spot   Right click: menu   Back / Forward buttons: entries",
+    "Click an object: show it and open its entry in the editor   Double-click: zoom in on that spot   Middle click: center on that spot",
+    "Right click: menu   Back / Forward buttons: previous / next entry of the file",
     "F frame model   L frame light   Tab next light   S solo light   A all groups for this object",
     "R radius rings   M markers   N node points   G grid   H fill light   P shadows   T textures",
     "C surroundings: the objects placed around it in the game   , / . previous / next placement",
@@ -135,6 +136,8 @@ class Viewer:
         self.last_click = (0.0, 0.0, 0.0)  # time, x, y of the last left click (double-click)
         self.menu = None                   # the right-click menu: {"x", "y", "items", "hover"}
         self.menu_at = (0.0, 0.0)
+        self.pending_click = None          # a single click on an object, run once no second click came
+        self.pending_ref_key = None        # the placement a clicked object should be shown at
         self.hover_node = ""
         self.node_points = []
         glfw.set_cursor_pos_callback(self.win, self._on_move)
@@ -217,9 +220,10 @@ class Viewer:
                     white, black = set(), set()
                     if self.request is not None:
                         white, black = self.world.filter_forms(*self.request[:3])
+                    prefer, self.pending_ref_key = self.pending_ref_key, None
                     ctx = self.world.surroundings(t, self.opts.get("world_which", 0),
                                                   WORLD_RADIUS, WORLD_LIMIT, progress=self._progress,
-                                                  white=white, black=black)
+                                                  white=white, black=black, prefer_key=prefer)
             except Exception as e:          # the object itself is still shown without them
                 ctx = {"count": 0, "where": "could not be read (%s)" % e, "groups": [], "ground": [],
                        "which": 0, "objects": 0, "scale": 1.0}
@@ -343,8 +347,8 @@ class Viewer:
         ctx = getattr(v, "context", None)
         if ctx:
             self.opts["world_which"] = ctx["which"]
-            for nf, mats in ctx["groups"]:
-                self.rend.add_instances(nf, mats, self._texture_request, self.world.texture_plan)
+            for nf, mats, infos in ctx["groups"]:
+                self.rend.add_instances(nf, mats, self._texture_request, self.world.texture_plan, infos)
             for g in ctx.get("ground") or []:
                 self.rend.add_ground(*g)
         if len(self.rend.textures) > 160:            # keep video memory in check over a long session
@@ -578,12 +582,14 @@ class Viewer:
             if button == left:
                 t0, lx, ly = self.last_click
                 now = time.time()
-                if now - t0 < 0.4 and abs(x - lx) + abs(y - ly) < 8:
+                if now - t0 < self.DOUBLE_CLICK_S and abs(x - lx) + abs(y - ly) < 8:
                     self.last_click = (0.0, 0.0, 0.0)
+                    self.pending_click = None
                     self._focus_at(x, y, zoom=0.5)       # double-click: in on that spot
                 else:
                     self.last_click = (now, x, y)
-                    self._click(x, y)
+                    if not self._click(x, y):             # not a light: maybe a placed object, once no
+                        self.pending_click = (now, x, y)  # second click makes it a double-click
             elif button == mid:
                 self._focus_at(x, y, zoom=1.0)           # middle click: center on that spot
             elif button == right:
@@ -615,12 +621,60 @@ class Viewer:
         i = int(np.argmin(d))
         return i if d[i] <= 16 else None
 
-    def _click(self, x, y):
+    DOUBLE_CLICK_S = 0.4
+
+    def _click(self, x, y) -> bool:
         # a click on empty space keeps the selection (its panel stays; Escape clears it), so the
         # first click of a double-click never throws it away
         i = self._light_at(x, y)
         if i is not None:
             self.select(i, tell_editor=True)
+            return True
+        return False
+
+    def _run_pending_click(self):
+        if self.pending_click is None or time.time() - self.pending_click[0] < self.DOUBLE_CLICK_S:
+            return
+        _t, x, y = self.pending_click
+        self.pending_click = None
+        self.open_object_at(x, y)
+
+    def open_object_at(self, x, y) -> bool:
+        """A surrounding object clicked: show it (at that placement) and open its entry in the editor."""
+        try:
+            info = self.rend.object_at(self._spot_at(x, y))
+        except Exception:
+            self.result_q.put(("log", traceback.format_exc()))
+            return False
+        if info is None:
+            return False
+        ref_key, base_key, model = info
+        groups = self.world.entries_for_object(base_key, model)
+        name = model.replace("/", "\\").rsplit("\\", 1)[-1] if model else "object"
+        if not groups:
+            self.status = "%s: no Light Placer entry for it in the loaded files" % name
+            self.status_color = hud.WARN
+            self._mark()
+            return False
+        path, ei, li = groups[0]
+        targets = self.world.dataset.targets_of(path, ei)
+        index = 0
+        for k, tg in enumerate(targets):
+            if tg.kind == "model" and model and scene.model_key(tg.text) == scene.model_key(model):
+                index = k
+                break
+            if tg.kind == "form" and base_key is not None and self.world.records is not None and \
+                    self.world.records.key_from_string(tg.text) == base_key:
+                index = k
+                break
+        self.pending_ref_key = ref_key
+        self.opts["world_which"] = 0
+        self.show(path, ei, li, keep_camera=False, target_index=index)
+        _emit({"event": "picked", "path": path, "entry": ei, "light": li, "open": True})
+        if len(groups) > 1:
+            self.status = "%s: %d Light Placer groups use it; showing %s entry %d" % (
+                name, len(groups), os.path.basename(path), ei)
+        return True
 
     def _spot_at(self, x, y):
         """The world point under the cursor: a light's marker, else the surface drawn there."""
@@ -887,7 +941,9 @@ class Viewer:
                 else:
                     left.add("Surroundings: placement %d of %d (, / .) - %s - %d objects within %d units" % (
                         ctx["which"] + 1, ctx["count"], ctx["where"], ctx["objects"], WORLD_RADIUS), hud.TEXT)
-                    if ctx.get("white"):
+                    if ctx.get("removed"):
+                        pass                                  # the where line already says the game shows nothing
+                    elif ctx.get("white"):
                         if ctx["which"] < ctx.get("listed", 0):
                             left.add("   a place the whiteList names (%d of the %d)" % (ctx["listed"], ctx["count"]), hud.OK)
                         else:
@@ -940,6 +996,11 @@ class Viewer:
             bottom.add("loading %d texture%s..." % (len(self.tex_pending), "" if len(self.tex_pending) == 1 else "s"), hud.DIM)
         bottom.add(self.status, self.status_color)
         panels.append((bottom, "bl"))
+        # the panels under the menu are kept while only the menu changes (moving over its rows)
+        key = repr((tuple(size), [(p.width, a, p.lines) for p, a in panels]))   # lines hold arrays: compared as text
+        if getattr(self, "_hud_base_key", None) != key:
+            self._hud_base = hud.render((w, h), panels)
+            self._hud_base_key = key
         if self.menu is not None:
             m = hud.Panel(self.MENU_WIDTH, size=self.MENU_SIZE, bg=(26, 27, 36, 250), border=(93, 179, 240, 255))
             for i, it in enumerate(self.menu["items"]):
@@ -950,8 +1011,8 @@ class Viewer:
                 else:
                     m.add(it[0], hud.TEXT)
             s = self._menu_scale()
-            panels.append((m, (self.menu["x"] * s, self.menu["y"] * s)))
-        return hud.render((w, h), panels)
+            return hud.render_onto(self._hud_base, [(m, (self.menu["x"] * s, self.menu["y"] * s))])
+        return self._hud_base
 
     def _detail_panel(self, v, L, w):
         p = hud.Panel(min(430, max(int(w * 0.34), 250)))
@@ -1135,7 +1196,8 @@ class Viewer:
             if self.dirty:
                 g.poll_events()
             else:
-                g.wait_events_timeout(0.25)
+                g.wait_events_timeout(0.05 if self.pending_click is not None else 0.25)
+            self._run_pending_click()
             if ipc_q is not None:
                 while True:
                     try:

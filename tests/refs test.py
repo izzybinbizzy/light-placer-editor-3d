@@ -229,6 +229,29 @@ def main():
     up3 = scene.World._up(np.zeros((17, 17, 3)), 8)
     check(up3.shape == (8, 8, 3), "bilinear resample keeps the channels")
 
+    # a reference removed the xEdit way (initially disabled, parked at z -30000) by a later plugin
+    r_int = grp(b"CELL", 0, grp(0, 2, grp(0, 3, int_cell + grp(0x000600, 6, grp(0x000600, 8,
+        refr(0x000700, 0x000500, (50, 60, refs.UDR_Z), (0, 0, 0), flags=refs.FLAG_DISABLED))))))
+    write(os.path.join(d, "Removal.esp"), tes4(["Base.esm"]) + r_int)
+
+    class SourceRemoval(Source):
+        plugins = ["Base.esm", "Patch.esp", "Removal.esp"]
+
+    rm = refs.Placements(SourceRemoval, Records)
+    hits = rm.find(("base.esm", 0x500))
+    keys = [rm.form_key(int(k)) for k in hits["key"]]
+    check(keys and keys[-1] == ("base.esm", 0x700), "a removed reference comes last among the placements (%s)" % keys)
+    gone = rm.removed_by(hits[-1])
+    check(gone is not None and gone[0] == "removal.esp" and gone[1] is not None
+          and gone[1]["pos"].tolist() == [50, 60, 70],
+          "the removal is named with the placement before it (%s)" % (
+              repr((gone[0], gone[1] is not None and gone[1]["pos"].tolist())) if gone else "none",))
+    near = rm.around(hits[0], 100000.0, 100)
+    check(not any(int(k) == int(hits[-1]["key"]) for k in near["key"]), "a removed reference is never drawn around another")
+    check(rm.removed_by(hits[0]) is None, "a placed reference is not called removed")
+    again_rm = refs.Placements(SourceRemoval, Records)
+    check(len(again_rm.removed) == len(rm.removed) == 1, "the removal survives the merged cache")
+
     print("PASS" if not FAILS else "FAILED: %d" % len(FAILS))
     return 1 if FAILS else 0
 

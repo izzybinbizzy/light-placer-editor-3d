@@ -25,6 +25,8 @@ import numpy as np
 from .vfs import cache_dir
 
 CACHE_VERSION = 5                # 5: master names read in full (4 cut them at 64 characters)
+MERGED_FORMAT = 2                # the merged load-order file's own layout (2: removed references kept apart)
+UDR_Z = -30000.0                 # xEdit's undelete-and-disable parks a removed reference here, initially disabled
 FLAG_DELETED = 0x20
 FLAG_DISABLED = 0x800
 FLAG_COMPRESSED = 0x40000
@@ -264,7 +266,7 @@ def _drop_old_caches():
 def _order_stamp(order: list, paths: list) -> str:
     """The load order and every plugin's size and time, folded into one key: any change - a plugin
     added, removed, moved or edited - and the merged file is rebuilt."""
-    crc = zlib.crc32(("%d|" % CACHE_VERSION).encode("utf-8"))
+    crc = zlib.crc32(("%d|%d|" % (CACHE_VERSION, MERGED_FORMAT)).encode("utf-8"))
     for name, path in zip(order, paths):
         try:
             st = os.stat(path) if path else None
@@ -273,6 +275,15 @@ def _order_stamp(order: list, paths: list) -> str:
         part = "%s|%s|%d|%d\n" % (name, (path or "").lower(), st.st_size if st else -1, st.st_mtime_ns if st else -1)
         crc = zlib.crc32(part.encode("utf-8"), crc)
     return "%08x-%d" % (crc, len(order))
+
+
+_ROW_DT = np.dtype([("key", "<i8"), ("base", "<i8"), ("cell", "<i8"), ("world", "<i8"),
+                    ("pos", "<f4", 3), ("rot", "<f4", 3), ("scale", "<f4"), ("flags", "<u4"), ("src", "<i4")])
+
+
+def _is_udr(rows):
+    """Removed the xEdit way: initially disabled and parked at z -30000 (works on one row or many)."""
+    return ((rows["flags"] & FLAG_DISABLED) != 0) & (rows["pos"][..., 2] == np.float32(UDR_Z))
 
 
 def _cache_name(path: str) -> str:
@@ -345,9 +356,8 @@ class Placements:
                 return (mi[hi] << 24) | (raw & 0xFFFFFF).astype(np.int64)
 
             if len(t):
-                g = np.zeros(len(t), dtype=[("key", "<i8"), ("base", "<i8"), ("cell", "<i8"), ("world", "<i8"),
-                                            ("pos", "<f4", 3), ("rot", "<f4", 3), ("scale", "<f4"),
-                                            ("flags", "<u4")])
+                g = np.zeros(len(t), dtype=_ROW_DT)
+                g["src"] = own
                 g["key"], g["base"], g["cell"] = glob(t["ref"]), glob(t["base"]), glob(t["cell"])
                 g["world"] = np.where(t["world"] == 0, -1, glob(t["world"]))
                 g["pos"], g["rot"], g["scale"], g["flags"] = t["pos"], t["rot"], t["scale"], t["flags"]
@@ -370,14 +380,22 @@ class Placements:
                 wg["parent"] = np.where(wt["parent"] == 0, -1, glob(wt["parent"]))
                 wg["pflags"], wg["edid"] = wt["pflags"], wt["edid"]
                 wparts.append(wg)
+        self.removed = np.zeros(0, dtype=_ROW_DT)       # the placement before the removal, per removed key
         if parts:
-            rev = np.concatenate(parts)[::-1]
+            every = np.concatenate(parts)
+            rev = every[::-1]
             _u, first = np.unique(rev["key"], return_index=True)    # the last plugin wins each one
             allr = rev[first]
             allr = allr[((allr["flags"] & FLAG_DELETED) == 0) & ((allr["key"] >> 24) >= 0)]
+            gone = allr["key"][_is_udr(allr)]
+            if len(gone):
+                # where the reference stood before the plugin that removed it: its latest version not parked
+                prior = rev[np.isin(rev["key"], gone) & ~_is_udr(rev)]
+                if len(prior):
+                    _u2, firstp = np.unique(prior["key"], return_index=True)
+                    self.removed = prior[firstp]
         else:
-            allr = np.zeros(0, dtype=[("key", "<i8"), ("base", "<i8"), ("cell", "<i8"), ("world", "<i8"),
-                                      ("pos", "<f4", 3), ("rot", "<f4", 3), ("scale", "<f4"), ("flags", "<u4")])
+            allr = np.zeros(0, dtype=_ROW_DT)
         self.refs = allr
         # cells and worldspaces: later plugins override earlier ones
         self.cell_xy, self.cell_name = {}, {}
@@ -445,6 +463,7 @@ class Placements:
         tables = {
             "stamp": np.array([stamp]),
             "refs": self.refs,
+            "removed": self.removed,
             "ground_keys": np.array(g_keys, np.int64).reshape(-1, 3),
             "ground_vals": np.array(g_vals, np.int64).reshape(-1, 2),
             "worlds_keys": np.array(w_keys, np.int64),
@@ -481,6 +500,7 @@ class Placements:
                 if str(z["stamp"][0]) != stamp:
                     return False
                 self.refs = z["refs"]
+                self.removed = z["removed"]
                 self.ground = {(int(a), int(b), int(c)): (int(o), int(at))
                                for (a, b, c), (o, at) in zip(z["ground_keys"].tolist(), z["ground_vals"].tolist())}
                 self.worlds = {int(k): (int(p), int(fl), str(nm)) for k, p, fl, nm in zip(
@@ -526,14 +546,25 @@ class Placements:
         if not bases:
             return self.refs[:0]
         hit = self.refs[np.isin(self.refs["base"], np.fromiter(bases, np.int64))]
-        # placements that start enabled first, then by load order
-        return hit[np.lexsort((hit["key"], (hit["flags"] & FLAG_DISABLED) != 0))]
+        # placements that start enabled first, then the ones a quest turns on, then removed ones; by load order
+        rank = np.where(_is_udr(hit), 2, np.where((hit["flags"] & FLAG_DISABLED) != 0, 1, 0))
+        return hit[np.lexsort((hit["key"], rank))]
+
+    def removed_by(self, ref):
+        """(plugin that removed it, its placement before the removal or None) for a removed reference,
+        else None."""
+        if not _is_udr(ref):
+            return None
+        by = self.order[int(ref["src"])] if 0 <= int(ref["src"]) < len(self.order) else "?"
+        hit = self.removed[self.removed["key"] == ref["key"]] if len(self.removed) else self.removed
+        return by, (hit[0] if len(hit) else None)
 
     def around(self, ref, radius: float, limit: int) -> np.ndarray:
         """References near `ref`: its own cell (an interior) or its worldspace, nearest first.
         Objects a quest turns on later are left out - unless `ref` is one of them itself: then it
         is shown among the set it is enabled with (such sets are often parked out of sight)."""
         r = self.refs
+        r = r[~_is_udr(r)]                    # removed references are never drawn in game
         if not int(ref["flags"]) & FLAG_DISABLED:
             r = r[(r["flags"] & FLAG_DISABLED) == 0]
         if int(ref["world"]) < 0:

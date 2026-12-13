@@ -65,8 +65,17 @@ class _Coverage:
         self.t = t
 
     def __setitem__(self, key, value):
-        self.t.draw.rectangle((0, 0, self.t.size[0], self.t.size[1]), fill=0)
+        ys, xs = (key + (slice(None),))[:2] if isinstance(key, tuple) else (slice(None), slice(None))
+        w, h = self.t.size
+        x0, x1 = xs.start or 0, w if xs.stop is None else xs.stop
+        y0, y1 = ys.start or 0, h if ys.stop is None else ys.stop
+        self.t.draw.rectangle((x0, y0, x1 - 1, y1 - 1), fill=0)
 
     def __getitem__(self, key):
+        """px[rows, cols, channel(s)]: every channel of the grey coverage image is the same."""
         cov = np.asarray(self.t.img, dtype=np.uint8)
-        return np.repeat(cov[:, :, None], 3, axis=2)
+        ys, xs, channels = key if isinstance(key, tuple) and len(key) == 3 else (*key, slice(None))
+        base = cov[ys, xs]
+        if isinstance(channels, (int, np.integer)):
+            return base
+        return np.repeat(base[..., None], 3, axis=-1)[..., channels]

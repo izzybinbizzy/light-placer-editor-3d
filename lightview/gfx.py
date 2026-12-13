@@ -380,16 +380,73 @@ def compute_tangents(pos, nrm, uv, idx):
     r = 1.0 / det
     sdir = (e1 * d2[:, 1:2] - e2 * d1[:, 1:2]) * r[:, None]
     tdir = (e2 * d1[:, 0:1] - e1 * d2[:, 0:1]) * r[:, None]
-    for k in range(3):
-        np.add.at(tan, tri[:, k], sdir)
-        np.add.at(bit, tri[:, k], tdir)
+    corners = tri.reshape(-1)
+    tan += scatter_add(n, corners, np.repeat(sdir, 3, axis=0))
+    bit += scatter_add(n, corners, np.repeat(tdir, 3, axis=0))
     return tan, bit
+
+
+def scatter_add(n, index, values):
+    """out[index[i]] += values[i] for (k, c) values - np.bincount per column, many times faster than np.add.at."""
+    values = np.asarray(values, np.float64)
+    out = np.empty((n, values.shape[1]), np.float64)
+    for c in range(values.shape[1]):
+        out[:, c] = np.bincount(index, weights=values[:, c], minlength=n)[:n]
+    return out
+
+
+def vertex_data(g):
+    """A shape's interleaved vertex buffer (pos, normal, tangent, bitangent, uv, colour as float32) with its
+    indices and model matrix, built once per shape and kept on it - the worker builds it when the NIF is read,
+    so the window thread only uploads. None when the shape has nothing to draw."""
+    cached = getattr(g, "_vertex_cache", None)
+    if cached is not None:
+        return cached or None
+    result = False
+    if g.positions is not None and g.indices is not None and len(g.indices) >= 3:
+        if g.skinned_world is not None:
+            pos = g.skinned_world.astype(np.float64)
+            nrm = g.skinned_normals
+            model = np.eye(4)
+        else:
+            pos = g.positions.astype(np.float64)
+            nrm = g.normals
+            model = g.world().matrix4()
+        n = len(pos)
+        idx = g.indices.astype(np.uint32)
+        idx = idx[: (len(idx) // 3) * 3]
+        if idx.size and int(idx.max()) < n:
+            if nrm is None:
+                nrm = _flat_normals(pos, idx)
+            nrm = nrm.astype(np.float64)
+            uv = g.uvs.astype(np.float64) if g.uvs is not None else None
+            tan, bit = compute_tangents(pos, nrm, uv, idx)
+            col = g.colors if g.colors is not None else np.ones((n, 4), np.float32)
+            uvv = uv if uv is not None else np.zeros((n, 2))
+            data = np.hstack([pos, nrm, tan, bit, uvv, col]).astype("f4")
+            lo, hi = pos.min(0), pos.max(0)
+            result = (data, idx, model, lo, hi)
+        elif idx.size:
+            g.warnings.append("triangle indices outside the vertex list - shape skipped")
+    g._vertex_cache = result
+    return result or None
+
+
+def prepare_vertex_data(nif_file):
+    """Build every shape's vertex buffer ahead of the upload (worker thread)."""
+    if nif_file is None:
+        return
+    for g in nif_file.geometries():
+        try:
+            vertex_data(g)
+        except Exception:                   # the upload reports a broken shape the same way as before
+            g._vertex_cache = None
 
 
 class Mesh:
     __slots__ = ("vao", "shadow_vao", "vbo", "ibo", "model", "normal_mat", "shape", "count",
                  "blend", "center", "textures", "double_sided", "alpha", "name", "lo", "hi",
-                 "emissive_override", "pbr", "local_corners", "context", "shared")
+                 "emissive_override", "pbr", "local_corners", "context", "shared", "ref_info")
 
 
 class Renderer:
@@ -471,7 +528,7 @@ class Renderer:
         self.meshes.extend(self._upload(nif_file, texture_request, texture_plan))
         self.shadow_dirty = True
 
-    def add_instances(self, nif_file, matrices, texture_request, texture_plan=None):
+    def add_instances(self, nif_file, matrices, texture_request, texture_plan=None, infos=None):
         """The surroundings: one upload of a model, drawn at every placement matrix (4x4).
         Marked `context`, so framing the object and its lights leaves them out."""
         base = self._upload(nif_file, texture_request, texture_plan)
@@ -481,6 +538,7 @@ class Renderer:
                 m = b if k == 0 else copy.copy(b)
                 m.shared = k > 0
                 m.context = True
+                m.ref_info = infos[k] if infos is not None and k < len(infos) else None
                 m.model = mat @ local[j]
                 lin = m.model[:3, :3]
                 try:
@@ -528,6 +586,7 @@ class Renderer:
         m.pbr = False
         m.context = True
         m.shared = False
+        m.ref_info = None
         self.meshes.append(m)
         self.shadow_dirty = True
 
@@ -546,28 +605,10 @@ class Renderer:
             sh = g.shader
             if sh is not None and sh.kind == "lighting" and sh.flags1 & (SF1_REFRACTION | SF1_FIRE_REFRACTION):
                 continue           # heat-haze refraction planes: a distortion, not a surface
-            if g.skinned_world is not None:
-                pos = g.skinned_world.astype(np.float64)
-                nrm = g.skinned_normals
-                model = np.eye(4)
-            else:
-                pos = g.positions.astype(np.float64)
-                nrm = g.normals
-                model = g.world().matrix4()
-            n = len(pos)
-            idx = g.indices.astype(np.uint32)
-            idx = idx[: (len(idx) // 3) * 3]
-            if idx.size == 0 or int(idx.max()) >= n:
-                g.warnings.append("triangle indices outside the vertex list - shape skipped")
+            vd = vertex_data(g)
+            if vd is None:
                 continue
-            if nrm is None:
-                nrm = _flat_normals(pos, idx)
-            nrm = nrm.astype(np.float64)
-            uv = g.uvs.astype(np.float64) if g.uvs is not None else None
-            tan, bit = compute_tangents(pos, nrm, uv, idx)
-            col = g.colors if g.colors is not None else np.ones((n, 4), np.float32)
-            uvv = uv if uv is not None else np.zeros((n, 2))
-            data = np.hstack([pos, nrm, tan, bit, uvv, col]).astype("f4")
+            data, idx, model, lo, hi = vd
             m = Mesh()
             m.name = g.name
             m.vbo = self.ctx.buffer(data.tobytes())
@@ -585,11 +626,11 @@ class Renderer:
             m.shape = g
             m.alpha = g.alpha
             m.blend = bool(g.alpha is not None and g.alpha.blend)
-            lo, hi = pos.min(0), pos.max(0)
             corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
             m.local_corners = corners
             m.context = False
             m.shared = False
+            m.ref_info = None
             wc = (np.c_[corners, np.ones(8)] @ model.T)[:, :3]
             m.lo, m.hi = wc.min(0), wc.max(0)
             m.center = (m.lo + m.hi) * 0.5
@@ -768,6 +809,23 @@ class Renderer:
         if abs(q[3]) < 1e-12:
             return None
         return q[:3] / q[3]
+
+    def object_at(self, point, tolerance=2.0):
+        """The placed surrounding object whose box holds `point` (the tightest one), as its ref_info."""
+        if point is None:
+            return None
+        p = np.asarray(point, float)
+        best, best_volume = None, None
+        for m in self.meshes:
+            info = getattr(m, "ref_info", None)
+            if info is None:
+                continue
+            if np.any(p < m.lo - tolerance) or np.any(p > m.hi + tolerance):
+                continue
+            volume = float(np.prod(np.maximum(m.hi - m.lo, 1.0)))
+            if best_volume is None or volume < best_volume:
+                best, best_volume = info, volume
+        return best
 
     # -- overlays ------------------------------------------------------------------
 
@@ -968,9 +1026,7 @@ def _hidden(o):
 def _flat_normals(pos, idx):
     tri = idx.reshape(-1, 3)
     fn = np.cross(pos[tri[:, 1]] - pos[tri[:, 0]], pos[tri[:, 2]] - pos[tri[:, 0]])
-    n = np.zeros_like(pos)
-    for k in range(3):
-        np.add.at(n, tri[:, k], fn)
+    n = scatter_add(len(pos), tri.reshape(-1), np.repeat(fn, 3, axis=0))
     ln = np.linalg.norm(n, axis=1, keepdims=True)
     ln[ln == 0] = 1
     return n / ln

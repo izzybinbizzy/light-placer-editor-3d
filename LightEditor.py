@@ -1842,8 +1842,11 @@ class LightPlacerApp(ctk.CTk):
         if ev == "picked":
             self._viewer_last = (msg.get("path"), msg.get("entry"), msg.get("light"))
             win = self._results_win
+            found = False
             if win is not None and win.winfo_exists():
-                win.select_match(msg.get("path"), msg.get("entry"), msg.get("light"))
+                found = win.select_match(msg.get("path"), msg.get("entry"), msg.get("light"))
+            if not found and msg.get("open"):
+                self._open_picked(msg.get("path"), msg.get("entry"), msg.get("light"))
         elif ev == "status":
             if not self._viewer.opened:
                 return                     # a warm start reads quietly until the viewer is opened
@@ -1883,6 +1886,25 @@ class LightPlacerApp(ctk.CTk):
                 pass
             if was_open or tail:
                 self._log("WARN", "3D viewer closed." + (" Its last words: " + tail if tail else ""))
+
+    def _open_picked(self, path, entry, light, tries=0):
+        """An object clicked in the 3D viewer: its file opens in the Lights window with its row selected."""
+        if not path or self._busy:
+            return
+        p = next((f for f in self._json_files if str(f) == path), None)
+        if p is None:
+            self._log("WARN", f'3D viewer: "{path}" is not among the loaded files.')
+            return
+        win = self._get_results_window()
+        if tries == 0:
+            win.refresh_files()
+            win.select_file_node("f:" + str(p))
+            win.deiconify()
+            self._log("INFO", f'3D viewer: opened "{p.name}" entry {entry} for the object you clicked.')
+        if win.select_match(path, entry, light if light is not None else 0):
+            return
+        if tries < 40:                     # rows go in a batch at a time; try again shortly
+            self.after(50, self._open_picked, path, entry, light, tries + 1)
 
     # -- Logging ------------------------------------------------------------
 

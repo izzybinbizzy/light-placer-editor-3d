@@ -202,6 +202,14 @@ def _graph(out, x, y, w, h, curves):
                 out[yy, np.clip(lx, x, x + w - 1)] = rgba
 
 
+def render_onto(base, panels):
+    """Draw panels over a finished overlay (a copy of it): the right-click menu over the cached HUD."""
+    out = base.copy()
+    h, w = out.shape[:2]
+    _draw(out, _gdi(), w, h, panels)
+    return out
+
+
 def render(size, panels):
     """panels: list of (Panel, anchor 'tl'|'tr'|'bl'|'br'). -> RGBA uint8 array (h, w, 4),
     row 0 at the top (the overlay quad's texture coordinates put it there)."""
@@ -243,6 +251,7 @@ def _draw(out, g, w, h, panels):
             _rounded(out, x - 1, y - 1, x + pw + 1, y + ph + 1, panel.border)
         _rounded(out, x, y, x + pw, y + ph, panel.bg)
         cy = y + 7
+        box = (x, y, x + pw, y + ph)             # this panel: the only area its text pass touches
         for part, color, bold, swatch, indent in rows:
             if part == GRAPH:
                 gh = bold
@@ -261,20 +270,30 @@ def _draw(out, g, w, h, panels):
                     out[sy + 1:sy + 12, sx + 1:sx + 12] = tuple(int(c) for c in swatch) + (255,)
                 cx += 18
             if part:
-                texts.setdefault(tuple(color), []).append((cx, cy, part, panel.size, bold))
+                texts.setdefault((tuple(color), box), []).append((cx, cy, part, panel.size, bold, box))
             cy += lh
     if texts:
         px = g.surface(w, h)
-        for color, items in texts.items():
-            px[:] = 0
-            for cx, cy, part, sz, bold in items:
+        for (color, _panel), items in texts.items():
+            # clear, draw and read back only the panels this colour has text in
+            x0 = max(min(it[5][0] for it in items), 0)
+            y0 = max(min(it[5][1] for it in items), 0)
+            x1 = min(max(it[5][2] for it in items), w)
+            y1 = min(max(it[5][3] for it in items), h)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            px[y0:y1, x0:x1] = 0
+            for cx, cy, part, sz, bold, _box in items:
                 g.text(cx, cy, part, sz, bold)
             g.flush()
-            cov = px[:, :, :3].max(axis=2)
+            cov = px[y0:y1, x0:x1, 0]                # white text on black: one channel is the coverage
             ys, xs = np.nonzero(cov)
             if not len(ys):
                 continue
-            a = cov[ys, xs].astype(np.float32)[:, None] / 255.0
+            ys = ys + y0
+            xs = xs + x0
+            cov = None
+            a = px[ys, xs, 0].astype(np.float32)[:, None] / 255.0
             dst = out[ys, xs].astype(np.float32)
             rgb = dst[:, :3] * (1.0 - a) + np.array(color[:3], np.float32) * a
             alpha = np.maximum(dst[:, 3:4], a * 255.0)

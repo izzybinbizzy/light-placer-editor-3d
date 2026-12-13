@@ -42,7 +42,13 @@ it is shown with the set it is turned on with. Outdoors the ground is drawn from
 heights, painted with its own land textures and vertex colors. The placed objects of the whole
 load order are kept on disk as one file per load order, so only the first time is slow.
 
-Mouse: left drag orbits, a click selects a light (Esc clears it), a double-click zooms in on the
+A reference a plugin removed the xEdit way (initially disabled and moved to z -30000) is never drawn
+as surroundings; when it is the placement shown, it stands where the plugin before the removal put
+it, and the screen names the plugin that removed it (the game shows nothing there).
+
+Mouse: left drag orbits, a click on a light selects it (Esc clears it), a click on a placed object
+shows that object at that placement and opens its Light Placer entry in the editor's Lights window
+(one object after another in a room), a double-click zooms in on the
 spot under the cursor; middle drag pans and a middle click centres the view on the spot; right
 drag pans and a right click opens a menu of the view's switches (each with its key); Alt or
 Ctrl + right drag zooms, the wheel zooms; the back / forward mouse buttons step the file's
