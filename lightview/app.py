@@ -891,7 +891,8 @@ class Viewer:
             self.ctx.copy_framebuffer(out, fbo)
             data = out.read(components=3)
             img = Image.frombytes("RGB", size, data).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
-            img.save(path)
+            from PIL import PngImagePlugin  # noqa: F401 - registers PNG where the packed program skipped Pillow's plugin scan
+            img.save(path, format="PNG")
         finally:
             fbo.release()
             out.release()
