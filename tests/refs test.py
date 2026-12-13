@@ -52,8 +52,8 @@ def refr(fid, base, pos, rot, scale=None, flags=0):
     return rec(b"REFR", fid, subs, flags)
 
 
-def land(fid):
-    vhgt = struct.pack("<f", 1.0) + bytes([1]) * (33 * 33) + b"\x00" * 3
+def land(fid, offset=1.0):
+    vhgt = struct.pack("<f", offset) + bytes([1]) * (33 * 33) + b"\x00" * 3
     vtxt = struct.pack("<HHf", 18, 0, 0.5)                 # row 1, column 1 of the quarter
     return rec(b"LAND", fid, [sub(b"DATA", struct.pack("<I", 0)), sub(b"VHGT", vhgt),
                               sub(b"BTXT", struct.pack("<IBBh", 0x000900, 0, 0, -1)),
@@ -162,6 +162,39 @@ def main():
     t0 = time.time()
     esp.read_plugin(broken)
     check(time.time() - t0 < 5, "the plugin reader also stops at a zero-size group")
+
+    # a master whose name is longer than 64 characters, and a second LAND on an existing cell
+    long_name = "A Very Long Plugin Name For Testing Master Names Past Sixty Four Characters.esm"
+    long_cell = rec(b"CELL", 0x000A00, [sub(b"EDID", b"LongInn\x00")])
+    write(os.path.join(d, long_name), tes4([]) + grp(b"CELL", 0, grp(0, 2, grp(0, 3, long_cell + grp(
+        0x000A00, 6, grp(0x000A00, 8, refr(0x000910, 0x000500, (1, 1, 1), (0, 0, 0))))))))
+    write(os.path.join(d, "Over.esp"), tes4([long_name]) + grp(b"CELL", 0, grp(0, 2, grp(0, 3, long_cell + grp(
+        0x000A00, 6, grp(0x000A00, 8, refr(0x00000910, 0x000500, (9, 9, 9), (0, 0, 0))))))))
+    write(os.path.join(d, "Ground.esp"), tes4(["Base.esm"]) + grp(b"WRLD", 0, world + grp(
+        0x000100, 1, ext_cell + grp(0x000200, 6, grp(0x000200, 9, land(0x01000950, 5.0))))))
+
+    class Source2:
+        plugins = ["Base.esm", "Patch.esp", long_name, "Over.esp", "Ground.esp"]
+
+        @staticmethod
+        def plugin_path(name):
+            return os.path.join(d, name)
+
+    pl2 = refs.Placements(Source2, Records)
+    over = pl2.refs[pl2.refs["key"] == pl2.form_int((long_name.lower(), 0x910))]
+    check(len(over) == 1 and over[0]["pos"].tolist() == [9, 9, 9],
+          "a master named past 64 characters: its reference's override wins")
+    gc2 = refs.ground_cells(pl2, ref, 100.0)
+    check(len(gc2) == 1 and gc2[0]["pos"][0][2] == 48.0,
+          "a second LAND on the same cell: the later plugin's ground (%s)" % (gc2[0]["pos"][0][2] if gc2 else None))
+
+    base = os.path.join(TMP, "LightPlacerViewer")
+    for v in (1, 99):
+        os.makedirs(os.path.join(base, "refs v%d" % v), exist_ok=True)
+        write(os.path.join(base, "refs v%d" % v, "x.npz"), b"0")
+    refs._drop_old_caches()
+    check(not os.path.isdir(os.path.join(base, "refs v1")) and os.path.isdir(os.path.join(base, "refs v99")),
+          "cache: an older version's folder goes, a newer version's stays")
 
     up = scene.World._up(np.array([[0.0, 1.0], [2.0, 3.0]]), 3)
     check(np.allclose(up, [[0, 0.5, 1], [1, 1.5, 2], [2, 2.5, 3]]), "bilinear resample of a grid")

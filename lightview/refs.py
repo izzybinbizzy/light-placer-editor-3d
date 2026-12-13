@@ -24,7 +24,7 @@ import numpy as np
 
 from .vfs import cache_dir
 
-CACHE_VERSION = 4
+CACHE_VERSION = 5                # 5: master names read in full (4 cut them at 64 characters)
 FLAG_DELETED = 0x20
 FLAG_DISABLED = 0x800
 FLAG_COMPRESSED = 0x40000
@@ -106,7 +106,9 @@ def read_refs(path: str):
     if buf[:4] != b"TES4" or len(buf) < 24:
         raise ValueError("not a Skyrim plugin")
     hsize = struct.unpack_from("<I", buf, 4)[0]
-    masters = [_name(d).decode("cp1252", "replace") for s, d in _subs(buf[24:24 + hsize]) if s == b"MAST"]
+    # master names in full: a plugin name may be far longer than an editor ID
+    masters = [(d or b"").split(b"\x00", 1)[0].decode("cp1252", "replace")
+               for s, d in _subs(buf[24:24 + hsize]) if s == b"MAST"]
     pos = 24 + hsize
     n = len(buf)
     while pos + 24 <= n:
@@ -234,11 +236,18 @@ def _cache_folder() -> str:
 
 
 def _drop_old_caches():
-    """Older formats' cache files are never read again: remove them (they are only ours)."""
+    """Older formats' cache files are never read again: remove them (they are only ours). A NEWER
+    version's folder is left alone - a newer build on the same PC still reads it."""
     root = cache_dir()
     for name in os.listdir(root):
         p = os.path.join(root, name)
-        if name == "refs" or (name.startswith("refs v") and name != "refs v%d" % CACHE_VERSION):
+        older = name == "refs"
+        if name.startswith("refs v"):
+            try:
+                older = int(name[6:]) < CACHE_VERSION
+            except ValueError:
+                older = False
+        if older:
             if os.path.isdir(p):
                 for f in os.listdir(p):
                     if f.endswith(".npz"):
@@ -369,7 +378,8 @@ class Placements:
         if lparts:
             la = np.concatenate(lparts)[::-1]
             _u, first = np.unique(la["land"], return_index=True)
-            for row in la[first]:
+            # two LAND records on one cell: the later plugin's is the one the game shows
+            for row in la[np.sort(first)[::-1]]:
                 if row["flags"] & FLAG_DELETED:
                     continue
                 xy = self.cell_xy.get(int(row["cell"]))

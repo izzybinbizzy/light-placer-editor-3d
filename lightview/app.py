@@ -651,6 +651,7 @@ class Viewer:
             if self.targets and self.request:
                 step = 1 if key == g.KEY_PAGE_DOWN else -1
                 self.target_index = (self.target_index + step) % len(self.targets)
+                self.opts["world_which"] = 0          # another model / form: its first placement
                 self.show(*self.request, keep_camera=False, target_index=self.target_index)
         elif key == g.KEY_F5:
             self.world.clear_cache()

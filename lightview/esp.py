@@ -175,12 +175,16 @@ class _PluginCache:
     def __init__(self):
         self.path = os.path.join(cache_dir(), "plugin index v%d.pickle" % CACHE_VERSION)
         for name in os.listdir(cache_dir()):      # older formats are never read again
-            if name.startswith("plugin index v") and name.endswith(".pickle") and \
-                    os.path.join(cache_dir(), name) != self.path:
+            if name.startswith("plugin index v") and name.endswith(".pickle"):
                 try:
-                    os.remove(os.path.join(cache_dir(), name))
-                except OSError:
-                    pass
+                    older = int(name[len("plugin index v"):-len(".pickle")]) < CACHE_VERSION
+                except ValueError:
+                    older = False
+                if older:                              # a newer build's cache is left alone
+                    try:
+                        os.remove(os.path.join(cache_dir(), name))
+                    except OSError:
+                        pass
         self.lock = threading.Lock()
         self.data = None
         self.dirty = False

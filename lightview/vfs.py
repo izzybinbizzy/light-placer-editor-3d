@@ -40,8 +40,21 @@ def cache_dir() -> str:
     else:                                   # Linux: the user's cache folder, not the home folder
         base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
     d = os.path.join(base, "LightPlacerViewer")
-    os.makedirs(d, exist_ok=True)
+    if not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
+        if os.name != "nt":                 # the first Linux builds kept it in the home folder
+            _drop_home_cache(os.path.join(os.path.expanduser("~"), "LightPlacerViewer"), d)
     return d
+
+
+def _drop_home_cache(old: str, new: str):
+    """Remove the cache the first Linux builds left in ~/LightPlacerViewer (only our own files)."""
+    if not os.path.isdir(old) or os.path.abspath(old) == os.path.abspath(new):
+        return
+    import shutil
+    ours = ("plugin index v", "archive index v", "refs", "viewer log")
+    if all(name.startswith(ours) for name in os.listdir(old)):
+        shutil.rmtree(old, ignore_errors=True)
 
 
 SKYRIM_SE_APPID = "489830"
