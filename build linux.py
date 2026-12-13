@@ -54,6 +54,23 @@ def ensure_fonts():
                  "and run the build again." % ", ".join(missing))
 
 
+def ensure_modules():
+    """Every module the program packs must be in the Python that runs this build (its venv)."""
+    import importlib.util
+    need = {"customtkinter": "customtkinter", "PIL": "Pillow", "numpy": "numpy", "moderngl": "moderngl",
+            "lz4": "lz4", "glfw": "glfw", "PyInstaller": "pyinstaller", "tkinter": None}
+    missing = [m for m in need if importlib.util.find_spec(m) is None]
+    if missing:
+        pip = [need[m] for m in missing if need[m]]
+        msg = "Missing in %s: %s." % (sys.executable, ", ".join(missing))
+        if pip:
+            msg += " Run: %s -m pip install -r requirements.txt" % sys.executable
+        if "tkinter" in missing:
+            msg += " Tkinter is the system package (python3-tk / tk / python3-tkinter)."
+        sys.exit(msg)
+
+
+ensure_modules()
 ensure_fonts()
 args = [
     sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed", "--strip",
