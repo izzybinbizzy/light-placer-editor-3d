@@ -690,6 +690,8 @@ def apply_extras(lights_entry: dict, values: dict) -> dict:
                 data = lights_entry["data"] = {}
             if key in ("offset", "rotation") and key not in data and not any(val):
                 continue
+            if key == "flags" and isinstance(data.get("flags"), list):
+                val = [s.strip() for s in str(val).split("|") if s.strip()]
             if data.get(key) != val:
                 data[key] = val
                 changed[key] = val
@@ -1680,9 +1682,11 @@ class ResultsWindow(ctk.CTkToplevel):
             self._f_size.set(data.get("size"))
         self._f_fade.set(data.get("fade"))
         self._f_bias.set(data.get("shadowDepthBias"))
+        self._x_shown = {}
         for key, _label, where, _parse, fmt in EXTRA_FIELDS:
             src = lights if where == "entry" else data
-            self._x_fields[key].set(fmt(src.get(key)))
+            self._x_shown[key] = fmt(src.get(key))
+            self._x_fields[key].set(self._x_shown[key])
         if isinstance(lights.get("nodes"), list) and "points" not in lights:
             self._x_fields["points"].set("")
             self._x_fields["points"].disable("placed by nodes")
@@ -1735,6 +1739,8 @@ class ResultsWindow(ctk.CTkToplevel):
                 continue
             if not raw and len(sel) > 1:
                 continue                    # several rows: blank means unchanged
+            if len(sel) == 1 and raw == getattr(self, "_x_shown", {}).get(key):
+                continue                    # left as shown: the file's own text is kept
             try:
                 extras[key] = parse(raw) if raw else []
             except ValueError as e:
@@ -2807,6 +2813,9 @@ class LightPlacerApp(ctk.CTk):
             return
         now = _undo_text(data)
         before = self._snap.get(path)
+        if before is None:                  # not recorded at load: from here on it is
+            self._snap[path] = now
+            return
         if before == now:
             return
         if self._undo_group is None:

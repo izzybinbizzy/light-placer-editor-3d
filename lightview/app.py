@@ -1386,6 +1386,9 @@ class Viewer:
         cmd = msg.get("cmd")
         if cmd == "dataset":
             files = msg.get("files") or {}
+            if self.opts.get("saved"):          # the saved-file view was of the old data
+                self.opts["saved"] = False
+                self._edited_copy = None
             self.world.dataset.set_all(files)
             self.refresh()
             if files and not self.request:       # a warm start: read the load order before it is shown
