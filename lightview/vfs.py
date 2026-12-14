@@ -345,6 +345,30 @@ class DataSource:
             self.problems.append("could not read %s: %s" % (relpath, e))
             return None, None
 
+    def list_loose(self, reldir: str) -> dict:
+        """A loose folder as the game sees it: {name lower: (real name, full path)} over every loose root,
+        the higher priority winning a name both hold (archives are not looked into)."""
+        parts = [p.lower() for p in bsamod.norm(reldir).split("\\") if p]
+        out = {}
+        for _name, dc in reversed(self._caches):          # lowest first, higher overwrite
+            cur = ""
+            ok = True
+            for part in parts:
+                listing = dc._list(cur)
+                if not listing or part not in listing:
+                    ok = False
+                    break
+                cur = (cur + "\\" + part) if cur else part
+            listing = dc._list(cur) if ok else None
+            if not listing:
+                continue
+            base = dc.find(cur) if cur else dc.root
+            if not base:
+                continue
+            for low, real in listing.items():
+                out[low] = (real, os.path.join(base, real))
+        return out
+
     def plugin_path(self, plugin: str):
         o = self.find_loose(plugin)
         return o.full if o else None

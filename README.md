@@ -57,8 +57,10 @@ load order are kept on disk as one file per load order, so only the first time i
 Inside, the room is lit the way the game lights that cell (**I** switches it off and on): the
 cell's own lighting, every part it takes from its lighting template, and its imagespace - the
 directional ambient colors, the directional light, the fog (near and far colors and distances,
-power, max) and the imagespace's saturation, brightness, contrast and tint. The screen names the
-template and the imagespace. Outdoors the game lights a place by its weather, which the viewer does
+power, max) and the imagespace's saturation, brightness, contrast and tint. A Luma Utility room file
+(`Luma\Cell\<plugin>\<cell's plugin>\<cell id>.json`, as Lumina and its patches ship them) replaces what
+the plugins wrote: its lighting block, inherit switches, template and imagespace, as Luma does in game.
+The screen names the room file, the template and the imagespace. Outdoors the game lights a place by its weather, which the viewer does
 not read (Y steps a sun and sky instead).
 
 A reference a plugin removed the xEdit way (initially disabled and moved to z -30000) is never drawn
@@ -81,7 +83,7 @@ are loaded, so Open 3D Viewer shows the scene at once.
 | `refs.py` | every placed object of the load order (REFR: base, position, rotation, scale, cell, worldspace), merged like the engine, for the surroundings (C); each interior's lighting, template and imagespace |
 | `vfs.py` | the data as the game sees it: MO2 priority (overwrite, modlist.txt, game Data), loose over archives, INI + plugin archives in load order; directory listings and archive directories cached (archive directories on disk too) |
 | `esp.py` | plugin reader: LIGH records (DATA = CommonLibSSE OBJ_LIGH, FNAM fade) and every form's model (ARMO through its armatures, RFCT through its art object), lighting templates (LGTM) and imagespaces (IMGS); merged by load order; cached on disk per plugin |
-| `celllight.py` | an interior's lighting: the cell's XCLL, the parts its inherit flags take from its lighting template (LGTM), and its imagespace (IMGS) |
+| `celllight.py` | an interior's lighting: the cell's XCLL, the parts its inherit flags take from its lighting template (LGTM), and its imagespace (IMGS), or a Luma Utility room file over them |
 | `placer.py` | Light Placer 5.2's placement rules (LightData.cpp GetOrCreateNode, Manager.cpp, RE.cpp GetPointAttachNode / IsUnderInactiveSwitchNode, ConfigData.h filters) and Community Shaders' inverse-square brightness / reach (RadiusMath.h) |
 | `scene.py` | the loaded files as Light Placer's model / form tables, PBR NIF Patcher texture swaps, one view at a time |
 | `gfx.py` | moderngl (OpenGL 3.3) renderer: per-pixel lights with their real falloff, normal / glow maps, alpha test / blend, effect shaders, omni shadow maps for Shadow lights (redrawn only when they change), markers, reach rings, reach map |

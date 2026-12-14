@@ -1253,7 +1253,8 @@ class Viewer:
                         ctx["which"] + 1, ctx["count"], ctx["where"], ctx["objects"], WORLD_RADIUS), hud.TEXT)
                     cl = ctx.get("cell_light")
                     if cl and self.opts.get("cell_light", True):
-                        parts = ["template %s" % cl["template"] if cl["template"] else "the cell's own lighting",
+                        parts = ([cl["source"]] if cl.get("source") else []) + [
+                                 "template %s" % cl["template"] if cl["template"] else "the cell's own lighting",
                                  "imagespace %s" % cl["imagespace"] if cl["imagespace"] else "no imagespace"]
                         left.add("   room lighting (I): %s" % ", ".join(parts + cl.get("notes", [])), hud.DIM)
                     elif cl:
