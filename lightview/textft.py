@@ -29,6 +29,7 @@ class Text:
         self.size = (0, 0)
         self.img = None
         self.draw = None
+        self.arr = None                 # the image as an array, made once per text pass
 
     def _font(self, size, bold):
         key = (size, bold)
@@ -53,6 +54,7 @@ class Text:
 
     def text(self, x, y, text, size, bold):
         self.draw.text((int(x), int(y)), text, fill=255, font=self._font(size, bold))
+        self.arr = None
 
     def flush(self):
         pass
@@ -70,10 +72,13 @@ class _Coverage:
         x0, x1 = xs.start or 0, w if xs.stop is None else xs.stop
         y0, y1 = ys.start or 0, h if ys.stop is None else ys.stop
         self.t.draw.rectangle((x0, y0, x1 - 1, y1 - 1), fill=0)
+        self.t.arr = None
 
     def __getitem__(self, key):
         """px[rows, cols, channel(s)]: every channel of the grey coverage image is the same."""
-        cov = np.asarray(self.t.img, dtype=np.uint8)
+        if self.t.arr is None:
+            self.t.arr = np.asarray(self.t.img, dtype=np.uint8)
+        cov = self.t.arr
         ys, xs, channels = key if isinstance(key, tuple) and len(key) == 3 else (*key, slice(None))
         base = cov[ys, xs]
         if isinstance(channels, (int, np.integer)):

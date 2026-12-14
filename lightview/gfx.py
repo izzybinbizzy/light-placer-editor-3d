@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 import struct
 
 import moderngl
@@ -482,11 +483,15 @@ class Mesh:
     __slots__ = ("vao", "shadow_vao", "vbo", "ibo", "model", "normal_mat", "shape", "count",
                  "blend", "center", "textures", "double_sided", "alpha", "name", "lo", "hi",
                  "emissive_override", "pbr", "local_corners", "context", "shared", "ref_info",
-                 "ukey", "uvals")
+                 "ukey", "uvals", "tex_ver", "texs", "mat_id", "mvals")
 
     def __init__(self):
         self.ukey = None         # the per-draw uniform values, built on the first draw
         self.uvals = None
+        self.tex_ver = -1        # the renderer's texture set these were resolved against
+        self.texs = None         # (diffuse, normal, glow, palette) textures bound for it
+        self.mat_id = -1         # its material: textures + every uniform but the matrices
+        self.mvals = None        # (u_model, u_normal_mat) values
 
 
 class Renderer:
@@ -494,6 +499,8 @@ class Renderer:
         self.ctx = ctx
         self._ucache: dict = {}
         self._ulast: dict = {}           # id(uniform) -> the value last written to it
+        self.tex_ver = 0                 # bumped whenever a texture arrives or leaves
+        self._materials: dict = {}       # material tuple -> its number
         sub = {"MAX": MAX_LIGHTS, "FACE": SHADOW_FACE, "SCALED": 0.8 * 70.0 * 70.0}
         self.mesh_prog = ctx.program(vertex_shader=MESH_VS, fragment_shader=MESH_FS % sub)
         self.shadow_prog = ctx.program(vertex_shader=SHADOW_VS, fragment_shader=SHADOW_FS)
@@ -594,6 +601,8 @@ class Renderer:
                 m.shared = k > 0
                 m.ukey = None
                 m.uvals = None
+                m.tex_ver = -1
+                m.mvals = None
                 m.context = True
                 m.ref_info = infos[k] if infos is not None and k < len(infos) else None
                 m.model = mat @ local[j]
@@ -728,6 +737,45 @@ class Renderer:
         if old is not None:
             old.release()
         self.textures[path_key] = tex
+        self.tex_ver += 1
+
+    def upload_compressed(self, path_key: str, fmt: int, grey: bool, levels) -> bool:
+        """A DDS's own block-compressed mips straight onto the GPU (see dds.compressed_levels). False when the
+        driver will not take them - the caller decodes instead."""
+        gl = _gl()
+        if gl is None:
+            return False
+        (w, h), _first = levels[0]
+        tex = self.ctx.texture((w, h), 4)
+        tex.use(7)                                         # unit 7: used by nothing else
+        try:
+            gl.glGetError()
+            for k, ((lw, lh), blob) in enumerate(levels):
+                gl.glCompressedTexImage2D(0x0DE1, k, fmt, lw, lh, 0, len(blob), blob)
+            gl.glTexParameteri(0x0DE1, 0x813C, 0)              # GL_TEXTURE_BASE_LEVEL
+            gl.glTexParameteri(0x0DE1, 0x813D, len(levels) - 1)  # GL_TEXTURE_MAX_LEVEL
+            if grey:                                           # one red channel read as grey, opaque
+                gl.glTexParameteri(0x0DE1, 0x8E43, 0x1903)
+                gl.glTexParameteri(0x0DE1, 0x8E44, 0x1903)
+                gl.glTexParameteri(0x0DE1, 0x8E45, 1)
+            if gl.glGetError() != 0:
+                tex.release()
+                return False
+        except Exception:
+            tex.release()
+            return False
+        tex.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR) if len(levels) > 1 else \
+            (moderngl.LINEAR, moderngl.LINEAR)
+        try:
+            tex.anisotropy = 8.0
+        except Exception:
+            pass
+        old = self.textures.get(path_key)
+        if old is not None:
+            old.release()
+        self.textures[path_key] = tex
+        self.tex_ver += 1
+        return True
 
     def drop_textures(self, keep=()):
         """Release every texture but those named in `keep` (lower-case paths)."""
@@ -735,6 +783,7 @@ class Renderer:
         for k in list(self.textures):
             if k not in keep:
                 self.textures.pop(k).release()
+        self.tex_ver += 1
 
     def bounds(self, solid_only=False):
         """Box of the drawn shapes; solid_only keeps to lit surfaces (glows and beams
@@ -1043,6 +1092,11 @@ class Renderer:
         wire = bool(opts.get("wireframe"))
         visible = self._in_view(vp)
         opaque = [m for m in visible if not m.blend]
+        for m in opaque:
+            if m.tex_ver != self.tex_ver:
+                self._resolve_material(m)
+        opaque.sort(key=lambda m: m.mat_id)        # one material after another: fewer state changes
+        self._last_mat = -2
         blended = [m for m in visible if m.blend]
         ctx.disable(moderngl.BLEND)
         ctx.disable(moderngl.CULL_FACE)
@@ -1069,6 +1123,7 @@ class Renderer:
             ctx.enable(moderngl.BLEND)
             ctx.wireframe = wire
             blended.sort(key=lambda m: -float(np.linalg.norm(m.center - eye)))
+            self._last_mat = -2
             for m in blended:
                 a = m.alpha
                 ctx.blend_func = (BLEND_MAP.get(a.src_blend, moderngl.SRC_ALPHA),
@@ -1140,21 +1195,20 @@ class Renderer:
                 ctx.enable(moderngl.CULL_FACE)
             else:
                 ctx.disable(moderngl.CULL_FACE)
-        dt, _ = self._tex(m.textures.get("diffuse"), self.white)
-        nt, has_n = self._tex(m.textures.get("normal"), self.flat_normal)
-        gt, has_g = self._tex(m.textures.get("glow"), self.black)
-        pt, has_p = self._tex(m.textures.get("palette"), self.white)
-        bound = self._bound
-        for unit, tex in ((0, dt), (1, nt), (2, gt), (4, pt)):
-            if bound[unit] is not tex:
-                bound[unit] = tex
-                tex.use(unit)
-        key = (has_n, has_g, has_p)
-        if m.ukey != key:
-            m.ukey = key
-            m.uvals = self._mesh_uniforms(m, has_n, has_g, has_p)
+        if m.tex_ver != self.tex_ver:
+            self._resolve_material(m)
         last = self._ulast
-        for u, value in m.uvals:
+        if m.mat_id != self._last_mat:
+            self._last_mat = m.mat_id
+            bound = self._bound
+            for unit, tex in zip((0, 1, 2, 4), m.texs):
+                if bound[unit] is not tex:
+                    bound[unit] = tex
+                    tex.use(unit)
+            vals = m.uvals
+        else:
+            vals = m.mvals                     # the same material: only its matrices
+        for u, value in vals:
             if last.get(id(u)) != value:
                 last[id(u)] = value
                 if isinstance(value, bytes):
@@ -1162,6 +1216,26 @@ class Renderer:
                 else:
                     u.value = value
         m.vao.render(moderngl.TRIANGLES, vertices=m.count)
+
+    def _resolve_material(self, m: Mesh):
+        """A shape's textures and uniforms against the textures loaded now; its material number."""
+        m.tex_ver = self.tex_ver
+        dt, _ = self._tex(m.textures.get("diffuse"), self.white)
+        nt, has_n = self._tex(m.textures.get("normal"), self.flat_normal)
+        gt, has_g = self._tex(m.textures.get("glow"), self.black)
+        pt, has_p = self._tex(m.textures.get("palette"), self.white)
+        m.texs = (dt, nt, gt, pt)
+        key = (has_n, has_g, has_p)
+        if m.ukey != key or m.uvals is None:
+            m.ukey = key
+            m.uvals = self._mesh_uniforms(m, has_n, has_g, has_p)
+        m.mvals = m.uvals[:2]                      # u_model, u_normal_mat come first
+        mat = (tuple(id(x) for x in m.texs), m.double_sided,
+               tuple((id(u), v) for u, v in m.uvals[2:]))
+        mid = self._materials.get(mat)
+        if mid is None:
+            mid = self._materials[mat] = len(self._materials)
+        m.mat_id = mid
 
     def _mesh_uniforms(self, m: Mesh, has_n, has_g, has_p):
         """A shape's per-draw uniform values, as (uniform, value) pairs - built once, not every frame."""
@@ -1218,6 +1292,54 @@ class Renderer:
             put("u_use_falloff", 0)
             put("u_greyscale", 0)
         return out
+
+
+class _GLCalls:
+    """The few OpenGL calls moderngl does not offer, from the driver itself."""
+
+    def __init__(self):
+        import ctypes
+        if os.name == "nt":
+            gl = ctypes.WinDLL("opengl32")
+            proc = gl.wglGetProcAddress
+            proc.restype = ctypes.c_void_p
+            proc.argtypes = [ctypes.c_char_p]
+            ftype = ctypes.WINFUNCTYPE
+
+            def get(name, restype, *args):
+                fn = getattr(gl, name, None)              # OpenGL 1.1: exported by opengl32
+                if fn is not None:
+                    fn.restype, fn.argtypes = restype, list(args)
+                    return fn
+                addr = proc(name.encode())
+                if not addr:
+                    raise OSError(name)
+                return ftype(restype, *args)(addr)
+        else:
+            import ctypes.util
+            gl = ctypes.CDLL(ctypes.util.find_library("GL") or "libGL.so.1")
+
+            def get(name, restype, *args):
+                fn = getattr(gl, name)
+                fn.restype, fn.argtypes = restype, list(args)
+                return fn
+        u, i = ctypes.c_uint, ctypes.c_int
+        self.glCompressedTexImage2D = get("glCompressedTexImage2D", None, u, i, u, i, i, i, i, ctypes.c_char_p)
+        self.glTexParameteri = get("glTexParameteri", None, u, u, i)
+        self.glGetError = get("glGetError", u)
+
+
+_GL_CALLS = []
+
+
+def _gl():
+    """The driver calls, loaded once on the window thread (None when they cannot be had)."""
+    if not _GL_CALLS:
+        try:
+            _GL_CALLS.append(_GLCalls())
+        except Exception:
+            _GL_CALLS.append(None)
+    return _GL_CALLS[0]
 
 
 class _GroundShape:

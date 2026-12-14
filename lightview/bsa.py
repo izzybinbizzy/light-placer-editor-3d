@@ -5,6 +5,7 @@ single files on demand. Layout per UESP "Skyrim Mod:Archive File Format".
 """
 from __future__ import annotations
 
+import mmap
 import os
 import struct
 import threading
@@ -31,6 +32,7 @@ class Bsa:
         self.files: dict[str, tuple[int, int, bool]] = {}
         self._lock = threading.Lock()
         self._fh = None
+        self._mm = None
         with open(path, "rb") as f:
             head = f.read(36)
             if len(head) < 36 or head[:4] != b"BSA\x00":
@@ -89,12 +91,14 @@ class Bsa:
     def read(self, path: str) -> bytes:
         key = norm(path)
         foff, size, comp = self.files[key]
-        with self._lock:
-            if self._fh is None:
-                self._fh = open(self.path, "rb")
-            fh = self._fh
-            fh.seek(foff)
-            data = fh.read(size)
+        mm = self._mm
+        if mm is None:
+            with self._lock:
+                if self._mm is None:
+                    self._fh = open(self.path, "rb")
+                    self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
+                mm = self._mm
+        data = mm[foff:foff + size]
         p = 0
         if self.flags & ARCH_EMBED_NAMES and self.version >= 104:
             p = 1 + data[0]
@@ -114,6 +118,9 @@ class Bsa:
 
     def close(self):
         with self._lock:
+            if self._mm is not None:
+                self._mm.close()
+                self._mm = None
             if self._fh:
                 self._fh.close()
                 self._fh = None

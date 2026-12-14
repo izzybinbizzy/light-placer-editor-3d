@@ -392,6 +392,7 @@ class _BsaIndexCache:
                 b.version, b.flags, b.files = hit[1], hit[2], hit[3]
                 b._lock = threading.Lock()
                 b._fh = None
+                b._mm = None
             else:
                 b = bsamod.open_bsa(path)
                 if b is not None:

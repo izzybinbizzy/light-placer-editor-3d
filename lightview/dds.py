@@ -46,6 +46,61 @@ def _mip_size(w, h, block, bpp):
     return w * h * bpp
 
 
+# block formats a GL 3.3 driver takes as they are: DXGI / FourCC -> (GL internal format, bytes per block,
+# BC4's one red channel shown as grey)
+GL_BLOCK = {
+    71: (0x83F1, 8, False), 72: (0x83F1, 8, False),          # BC1 (RGBA: its 1-bit alpha kept)
+    74: (0x83F2, 16, False), 75: (0x83F2, 16, False),        # BC2
+    77: (0x83F3, 16, False), 78: (0x83F3, 16, False),        # BC3
+    80: (0x8DBB, 8, True), 81: (0x8DBC, 8, True),            # BC4 unorm / snorm
+    83: (0x8DBD, 16, False), 84: (0x8DBE, 16, False),        # BC5
+    98: (0x8E8C, 16, False), 99: (0x8E8C, 16, False),        # BC7 (sRGB twins read as plain, as the decode did)
+    b"DXT1": (0x83F1, 8, False), b"DXT2": (0x83F2, 16, False), b"DXT3": (0x83F2, 16, False),
+    b"DXT4": (0x83F3, 16, False), b"DXT5": (0x83F3, 16, False),
+    b"ATI1": (0x8DBB, 8, True), b"BC4U": (0x8DBB, 8, True), b"BC4S": (0x8DBC, 8, True),
+    b"ATI2": (0x8DBD, 16, False), b"BC5U": (0x8DBD, 16, False), b"BC5S": (0x8DBE, 16, False),
+}
+
+
+def compressed_levels(data: bytes, max_size: int = 1024):
+    """A block-compressed 2D DDS as GPU-ready levels: (GL format, grey_from_red, [((w, h), bytes), ...]) from the
+    largest mip no bigger than max_size down; None for anything the decode route must handle."""
+    if len(data) < 128 or data[:4] != b"DDS ":
+        return None
+    height, width = struct.unpack_from("<2I", data, 12)
+    mips = max(1, struct.unpack_from("<I", data, 28)[0])
+    pf_flags, fourcc = struct.unpack_from("<I4s", data, 80)
+    caps2 = struct.unpack_from("<I", data, 112)[0]
+    if caps2 & 0x200 or not pf_flags & DDPF_FOURCC or not width or not height:
+        return None                                      # cubemaps, uncompressed layouts
+    offset = 128
+    key = fourcc
+    if fourcc == b"DX10":
+        if len(data) < 148:
+            return None
+        dxgi, dim, _misc, asize, _misc2 = struct.unpack_from("<5I", data, 128)
+        if dim != 3 or asize > 1:                        # only plain 2D textures
+            return None
+        key, offset = dxgi, 148
+    spec = GL_BLOCK.get(key)
+    if spec is None:
+        return None
+    fmt, block, grey = spec
+    levels = []
+    w, h, off = width, height, offset
+    for _k in range(mips):
+        n = max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * block
+        if off + n > len(data):
+            break
+        if max(w, h) <= max_size or _k == mips - 1:
+            levels.append(((w, h), data[off:off + n]))
+        off += n
+        w, h = max(1, w // 2), max(1, h // 2)
+    if not levels or max(levels[0][0]) > max_size * 2:
+        return None                                      # no stored mip near the size cap: decode and reduce
+    return fmt, grey, levels
+
+
 def load_dds(data: bytes, max_size: int = 1024):
     """-> (rgba uint8 array (h, w, 4), info dict); never larger than max_size."""
     a, info = _load(data, max_size)

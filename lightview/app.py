@@ -114,6 +114,8 @@ class Viewer:
         self.tex_ready = collections.deque()   # loaded, waiting for their upload
         self._hud_tex_t = 0.0
         self.tex_failed: dict = {}
+        self.tex_decode_only: set = set()      # textures the driver would not take compressed
+        self._tex_paths: dict = {}
         self.worker = threading.Thread(target=self._worker, daemon=True)
         self.worker.start()
         self.view = None
@@ -328,10 +330,14 @@ class Viewer:
             # a big room's textures arrive together: upload for a few ms a frame, the rest next frame
             t0 = time.perf_counter()
             while self.tex_ready and time.perf_counter() - t0 < TEXTURE_UPLOAD_S:
-                key, rgba = self.tex_ready.popleft()
+                key, payload = self.tex_ready.popleft()
                 self.tex_pending.discard(key)
-                if rgba is not None:
-                    self.rend.upload_texture(key, rgba)
+                if isinstance(payload, tuple):
+                    if not self.rend.upload_compressed(key, *payload):
+                        self.tex_decode_only.add(key)      # the driver refused it: decoded instead
+                        self._texture_request_key(key)
+                elif payload is not None:
+                    self.rend.upload_texture(key, payload)
             changed = True
         if changed and not hud_changed:
             # only textures came: the scene redraws at once; the HUD's "loading N textures" count
@@ -343,25 +349,36 @@ class Viewer:
         if changed:
             self._mark(hud_changed)
 
+    def _texture_request_key(self, key):
+        path = self._tex_paths.get(key)
+        if path is not None:
+            self._texture_request(path)
+
     def _texture_request(self, path):
         p = texture_rel(path)
         key = path.lower()
+        self._tex_paths[key] = path
         if key in self.rend.textures or key in self.tex_pending or key in self.tex_failed:
             return
         self.tex_pending.add(key)
         src = self.world.source
 
+        decode_only = key in self.tex_decode_only
+
         def job():
-            rgba = None
+            payload = None
             try:
                 data, _o = src.read(p)
                 if data is None:
                     self.tex_failed[key] = "not found"
                 else:
-                    rgba, _info = dds.load_dds(data, 1024)
+                    # the file's own compressed mips when the driver takes them, else decoded here
+                    payload = None if decode_only else dds.compressed_levels(data, 1024)
+                    if payload is None:
+                        payload, _info = dds.load_dds(data, 1024)
             except Exception as e:
                 self.tex_failed[key] = str(e)
-            self.result_q.put(("texture", key, rgba))
+            self.result_q.put(("texture", key, payload))
             self._wake()
 
         self.tex_pool.submit(job)
