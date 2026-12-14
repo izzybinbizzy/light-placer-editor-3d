@@ -17,7 +17,10 @@ ACCENT = (93, 179, 240, 255)
 WARN = (211, 139, 63, 255)
 ERR = (220, 90, 70, 255)
 OK = (106, 170, 100, 255)
-PANEL = (12, 12, 18, 200)
+PANEL = (12, 12, 18, 120)          # the three panels: see-through enough that the scene shows behind them
+
+# each keyed panel's header row as last drawn, in framebuffer pixels: key -> (x0, y0, x1, y1); a click there folds it
+HEADERS: dict = {}
 
 if os.name == "nt":
     from ctypes import wintypes
@@ -130,12 +133,13 @@ GRAPH = "\x00graph"
 class Panel:
     """Lines of (text, color, bold, swatch) laid out top-down."""
 
-    def __init__(self, width, size=14, bg=PANEL, border=None):
+    def __init__(self, width, size=14, bg=PANEL, border=None, key=None):
         self.width = width
         self.size = size
         self.lines = []
         self.bg = bg                # the panel's fill
         self.border = border        # a 1-pixel frame (a menu), or None
+        self.key = key              # a panel that folds: its first line is its header (HEADERS)
 
     def add(self, text, color=TEXT, bold=False, swatch=None, indent=0):
         self.lines.append((str(text), color, bold, swatch, indent))
@@ -216,6 +220,7 @@ def render(size, panels):
     w, h = max(size[0], 1), max(size[1], 1)
     g = _gdi()
     out = np.zeros((h, w, 4), np.uint8)
+    HEADERS.clear()
     # a framed panel (a menu) is a layer above the rest: drawn whole after them, text included
     _draw(out, g, w, h, [p for p in panels if p[0].border is None])
     _draw(out, g, w, h, [p for p in panels if p[0].border is not None])
@@ -229,7 +234,8 @@ def _draw(out, g, w, h, panels):
             continue
         lh = panel.size + 5
         rows = []
-        for text, color, bold, swatch, indent in panel.lines:
+        head_rows = 0
+        for n, (text, color, bold, swatch, indent) in enumerate(panel.lines):
             if text == GRAPH:
                 rows.append((GRAPH, color, bold, None, 0))
                 continue
@@ -237,6 +243,8 @@ def _draw(out, g, w, h, panels):
             parts = _wrap(g, text, panel.size, bold, avail) if text else [""]
             for k, part in enumerate(parts):
                 rows.append((part, color, bold, swatch if k == 0 else None, indent + (12 if k else 0)))
+            if n == 0:
+                head_rows = len(parts)
         ph = 12 + sum((r[2] + 6) if r[0] == GRAPH else lh for r in rows)
         pw = panel.width
         if isinstance(anchor, tuple):            # (x, y): a menu at the cursor, kept on screen
@@ -247,6 +255,8 @@ def _draw(out, g, w, h, panels):
             y = 10 if anchor in ("tl", "tr") else h - ph - 10
             y = max(y, 10)
         ph = min(ph, h - 20)
+        if panel.key is not None:
+            HEADERS[panel.key] = (x, y, x + pw, min(y + 7 + head_rows * lh, y + ph))
         if panel.border is not None:
             _rounded(out, x - 1, y - 1, x + pw + 1, y + ph + 1, panel.border)
         _rounded(out, x, y, x + pw, y + ph, panel.bg)

@@ -134,6 +134,7 @@ class Viewer:
                      "exposure": 1.0, "ambient_level": 1, "wireframe": False, "two_sided": False,
                      "help": True, "world": True, "world_which": 0, "clean": False, "sun": 0,
                      "animate": False, "saved": False, "cell_light": True}
+        self.collapsed = {}             # panel key ("info", "light", "keys") -> folded to its header
         self.ambients = [(0.0, 0.0, 0.0), (0.035, 0.035, 0.045), (0.09, 0.09, 0.1), (0.22, 0.22, 0.24)]
         # camera
         self.target = np.zeros(3)
@@ -661,6 +662,11 @@ class Viewer:
             if moved:
                 return
             x, y = self.mouse
+            if button == left and (key := self._header_at(x, y)) is not None:
+                self.collapsed[key] = not self.collapsed.get(key, False)    # a click on a panel's header folds / opens it
+                self.last_click = (0.0, 0.0, 0.0)
+                self._mark()
+                return
             if button == left:
                 t0, lx, ly = self.last_click
                 now = time.time()
@@ -1297,10 +1303,14 @@ class Viewer:
                     if e.startswith("KEY "):
                         left.add("%s entry %d lights[%d]: %s" % (os.path.basename(r.group[0]), r.group[1],
                                                                 r.group[2], e), hud.ERR)
+        left.key = "info"
         panels = [(left, "tl")]
         if v is not None and self.selected is not None and self.selected < len(v.lights):
-            panels.append((self._detail_panel(v, v.lights[self.selected], w), "tr"))
-        bottom = hud.Panel(min(w - 20, 760), size=13)
+            detail = self._detail_panel(v, v.lights[self.selected], w)
+            detail.key = "light"
+            panels.append((detail, "tr"))
+        bottom = hud.Panel(min(w - 20, 760), size=13, key="keys")
+        bottom.add("Keys and view", hud.ACCENT, bold=True)
         if self.opts["help"]:
             for line in KEYS_HELP:
                 bottom.add(line, hud.DIM)
@@ -1326,6 +1336,8 @@ class Viewer:
             bottom.add("loading %d texture%s..." % (len(self.tex_pending), "" if len(self.tex_pending) == 1 else "s"), hud.DIM)
         bottom.add(self.status, self.status_color)
         panels.append((bottom, "bl"))
+        for p, _a in panels:
+            self._fold(p)
         # the panels under the menu are kept while only the menu changes (moving over its rows)
         key = repr((tuple(size), [(p.width, a, p.lines) for p, a in panels]))   # lines hold arrays: compared as text
         if getattr(self, "_hud_base_key", None) != key:
@@ -1343,6 +1355,29 @@ class Viewer:
             s = self._menu_scale()
             return hud.render_onto(self._hud_base, [(m, (self.menu["x"] * s, self.menu["y"] * s))])
         return self._hud_base
+
+    def _fold(self, p):
+        """A panel's header carries [-] (click folds it) or [+] (click opens it); a folded panel keeps only its header
+        (the keys panel also its status line, so a load or an error still shows)."""
+        if p.key is None or not p.lines:
+            return
+        folded = self.collapsed.get(p.key, False)
+        text, color, bold, swatch, indent = p.lines[0]
+        head = ("[+] " if folded else "[-] ") + text
+        if folded:
+            keep = [p.lines[-1]] if p.key == "keys" and len(p.lines) > 1 else []
+            p.lines = [(head, color, bold, swatch, indent)] + keep
+        else:
+            p.lines[0] = (head, color, bold, swatch, indent)
+
+    def _header_at(self, x, y):
+        """The keyed panel whose header row is under the window point (x, y), or None."""
+        s = self._menu_scale()
+        fx, fy = x * s, y * s
+        for key, (x0, y0, x1, y1) in hud.HEADERS.items():
+            if x0 <= fx < x1 and y0 <= fy < y1:
+                return key
+        return None
 
     def _detail_panel(self, v, L, w):
         p = hud.Panel(min(430, max(int(w * 0.34), 250)))
@@ -1620,6 +1655,7 @@ def main(argv=None):
     ap.add_argument("--mo2-ini")
     ap.add_argument("--mo2-profile")
     ap.add_argument("--data-dir")
+    ap.add_argument("--fold", default="", help="picture tests: panels shown folded, info,light,keys")
     ap.add_argument("--extra-mod", help="picture tests: one more mod folder on top of the load order")
     ap.add_argument("--extra-plugins", help="picture tests: that mod's plugins, a.esp|b.esp")
     ap.add_argument("--all", action="store_true", help="show every loaded file's groups for the object")
@@ -1702,6 +1738,8 @@ def main(argv=None):
         v.selected = args.select
     if args.solo:
         v.opts["solo"] = True
+    for k in [s.strip() for s in args.fold.split(",") if s.strip()]:
+        v.collapsed[k] = True
     for kv in args.opt:
         k, _, val = kv.partition("=")
         if k in v.opts:

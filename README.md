@@ -40,6 +40,10 @@ Laminin's Light Placer Editor (`LightEditor original.py`, as he sent it 2026-12-
 
 ## The viewer (lightview\)
 
+The three panels (the object, the selected light, the keys and view) are see-through, and a click on a
+panel's top line ([-] / [+]) folds it to that line or opens it again; the keys panel keeps its status
+line when folded.
+
 New keys: Ctrl + left drag a light moves it (the editor writes its point or offset, undoable); F12 saves a
 picture into Pictures\Light Placer Editor; O shows the saved file in place of the edits; K plays the LIGH
 record's flicker / pulse; Y steps a sun and sky (morning, noon, evening, night) with its own shadow map.
