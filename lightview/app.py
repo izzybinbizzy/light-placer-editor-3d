@@ -43,7 +43,8 @@ KEYS_HELP = [
     "Right click: menu   Back / Forward buttons: previous / next entry of the file",
     "F frame model   L frame light   Tab next light   S solo light   A all groups for this object",
     "R radius rings   M markers   N node points   G grid   H fill light   P shadows   T textures",
-    "C surroundings: the objects placed around it in the game   , / . previous / next placement",
+    "C surroundings: the objects placed around it in the game   , / . previous / next placement   White dots: click to switch to that lit object",
+    "U clean view: only the rendered scene (U again brings everything back)",
     "1 lit   2 unlit   3 normals   4 grey clay   5 reach map   W wireframe   B two-sided   +/- exposure   [ / ] ambient",
     "Up / Down: previous / next entry of the file   PgUp / PgDn: next model / form of this entry   F5 reload   F1 hide help",
 ]
@@ -387,8 +388,20 @@ class Viewer:
             if sel is None:
                 sel = next((i for i, L in enumerate(v.lights) if L.group[:2] == (path, ei)), None)
         self.selected = sel
-        if not keep_camera:
+        carry, self._carry = getattr(self, "_carry", None), None
+        if carry is not None and ctx and "world" in ctx:
+            # the same room from the same spot: old object's space -> world -> new object's space
+            to_new = np.linalg.inv(ctx["world"]) @ carry[0]
+            tgt = (to_new @ np.r_[carry[1], 1.0])[:3]
+            eye = (to_new @ np.r_[carry[2], 1.0])[:3]
+            off = eye - tgt
+            self.target = tgt
+            self.dist = max(float(np.linalg.norm(off)), 1.0)
+            self.yaw = math.atan2(off[1], off[0])
+            self.pitch = math.asin(float(np.clip(off[2] / self.dist, -1.0, 1.0)))
+        elif not keep_camera:
             self.frame_model(face_light=True)
+        self.room_lit = self.rend.lit_objects() if ctx else []
         self.node_points = []
         if v.nif is not None and v.nif.root is not None:
             for o in v.nif.root.walk():
@@ -444,6 +457,16 @@ class Viewer:
                     xray += [[*a, *axc], [*b, *axc]]
                 xray.append(gfx.circle_lines(L.position, ms * 2.6, (1, 1, 1, 0.95), 32))
         self.rend.set_markers(np.array(inst, "f4") if inst else None)
+        room = getattr(self, "room_lit", None) or [] if self.opts.get("world") else []
+        if room:
+            pts = np.array([[p[0], p[1], p[2] + ms * 1.5] for p, _i in room], "f4")
+            self._room_dots = (pts, [i for _p, i in room])
+            self.rend.set_lines("room_rim", np.c_[pts, np.tile([0.05, 0.05, 0.07, 0.9], (len(pts), 1))].astype("f4"))
+            self.rend.set_lines("room_dot", np.c_[pts, np.tile([0.95, 0.96, 1.0, 1.0], (len(pts), 1))].astype("f4"))
+        else:
+            self._room_dots = None
+            self.rend.set_lines("room_rim", None)
+            self.rend.set_lines("room_dot", None)
         parts = [np.asarray(x, "f4").reshape(-1, 7) for x in rings + xray if len(x)]
         self.rend.set_lines("xray", np.vstack(parts) if parts else None)
         scene_lines = []
@@ -651,7 +674,23 @@ class Viewer:
         if i is not None:
             self.select(i, tell_editor=True)
             return True
+        info = self._room_marker_at(x, y)
+        if info is not None:
+            self._open_object(info, carry=True)
+            return True
         return False
+
+    def _room_marker_at(self, x, y):
+        """The surrounding lit object whose dot is drawn within 14 pixels of (x, y)."""
+        dots = getattr(self, "_room_dots", None)
+        if not dots or not getattr(self, "room_lit", None) or not self.opts.get("world") or self.opts.get("clean"):
+            return None
+        pts, infos = dots
+        sx, sy, ok = self._project(pts)
+        d = np.hypot(sx - x, sy - y)
+        d[~ok] = 1e9
+        k = int(np.argmin(d))
+        return infos[k] if d[k] <= 14 else None
 
     def _run_pending_click(self):
         if self.pending_click is None or time.time() - self.pending_click[0] < self.DOUBLE_CLICK_S:
@@ -669,7 +708,12 @@ class Viewer:
             return False
         if info is None:
             return False
-        ref_key, base_key, model = info
+        return self._open_object(info, carry=False)
+
+    def _open_object(self, info, carry):
+        """Show a surrounding object (that placement) and open its entry in the editor; `carry` keeps
+        the room and the camera exactly where they are."""
+        ref_key, base_key, model = info[:3]
         groups = self.world.entries_for_object(base_key, model)
         name = model.replace("/", "\\").rsplit("\\", 1)[-1] if model else "object"
         if not groups:
@@ -690,6 +734,8 @@ class Viewer:
                 break
         self.pending_ref_key = ref_key
         self.opts["world_which"] = 0
+        ctx = getattr(self.view, "context", None) if self.view is not None else None
+        self._carry = (ctx["world"], self.target.copy(), self.eye()) if (carry and ctx and "world" in ctx) else None
         self.show(path, ei, li, keep_camera=False, target_index=index)
         _emit({"event": "picked", "path": path, "entry": ei, "light": li, "open": True})
         if len(groups) > 1:
@@ -767,6 +813,7 @@ class Viewer:
             rows.append((tick(o["mode"] == n, "%s   (%d)" % (text, n + 1)), key(k)))
         rows.append(None)
         rows.append((tick(o["help"], "Key list on screen   (F1)"), key(g.KEY_F1)))
+        rows.append((tick(o.get("clean", False), "Clean view: only the scene   (U)"), key(g.KEY_U)))
         rows.append(("Reload   (F5)", key(g.KEY_F5)))
         return rows
 
@@ -910,6 +957,8 @@ class Viewer:
             self.refresh()
         elif key == g.KEY_F1:
             o["help"] = not o["help"]
+        elif key == g.KEY_U:
+            o["clean"] = not o.get("clean", False)
         elif key == g.KEY_C:
             o["world"] = not o["world"]
             self.refresh()

@@ -171,8 +171,20 @@ class ViewerLink:
         self.opened = True
         if self.pending:
             self._flush()
+        self._let_viewer_come_forward()
         self.send({"cmd": "show", "path": str(path), "entry": int(entry),
                    "light": None if light is None else int(light)})
+
+    def _let_viewer_come_forward(self):
+        """The user asked for the 3D view (a double-click, View in 3D, Open 3D Viewer): Windows lets only
+        the program in front hand the front to another one, so the editor hands it to the viewer."""
+        if os.name != "nt" or self.proc is None:
+            return
+        try:
+            import ctypes
+            ctypes.windll.user32.AllowSetForegroundWindow(int(self.proc.pid))
+        except (OSError, AttributeError):
+            pass
 
     def settings_changed(self):
         if self.running():

@@ -26,6 +26,7 @@ from .placer import is_under_inactive_switch
 
 MAX_LIGHTS = 64
 MAX_SHADOW = 8
+MAX_MARKERS = MAX_LIGHTS * 4 + 1024   # the lights' markers and the room's lit objects
 SHADOW_FACE = 512
 SF1_SPECULAR = 1 << 0
 SF1_REFRACTION = 1 << 15
@@ -273,16 +274,25 @@ FLAT_VS = """
 #version 330
 uniform mat4 u_viewproj;
 uniform float u_point;
+uniform vec2 u_viewport;
 in vec3 in_pos; in vec4 in_col;
 out vec4 v_col;
-void main() { v_col = in_col; gl_Position = u_viewproj * vec4(in_pos, 1.0); gl_PointSize = u_point; }
+flat out vec2 v_center;
+void main() {
+    v_col = in_col;
+    gl_Position = u_viewproj * vec4(in_pos, 1.0);
+    gl_PointSize = u_point;
+    v_center = (gl_Position.xy / max(gl_Position.w, 1e-6) * 0.5 + 0.5) * u_viewport;
+}
 """
+# round points from the fragment's distance to the point's centre: gl_PointCoord reads 0 on drivers
+# that give this context no point sprites (measured: every round fragment was discarded)
 FLAT_FS = """
 #version 330
-in vec4 v_col; out vec4 f_color;
-uniform int u_round;
+in vec4 v_col; flat in vec2 v_center; out vec4 f_color;
+uniform int u_round; uniform float u_point;
 void main() {
-    if (u_round == 1) { vec2 p = gl_PointCoord * 2.0 - 1.0; if (dot(p, p) > 1.0) discard; }
+    if (u_round == 1 && distance(gl_FragCoord.xy, v_center) > u_point * 0.5) discard;
     f_color = v_col;
 }
 """
@@ -489,7 +499,7 @@ class Renderer:
         ico_v, ico_i = _icosphere(1)
         self.ico_vbo = ctx.buffer(ico_v.astype("f4").tobytes())
         self.ico_ibo = ctx.buffer(ico_i.astype("u4").tobytes())
-        self.marker_inst = ctx.buffer(reserve=MAX_LIGHTS * 4 * 8 * 4)
+        self.marker_inst = ctx.buffer(reserve=MAX_MARKERS * 8 * 4)
         self.marker_vao = ctx.vertex_array(self.marker_prog, [
             (self.ico_vbo, "3f", "in_pos"),
             (self.marker_inst, "3f 1f 4f/i", "i_center", "i_scale", "i_col")],
@@ -836,7 +846,7 @@ class Renderer:
         if point is None:
             return None
         p = np.asarray(point, float)
-        best, best_volume = None, None
+        best, best_rank = None, None
         for m in self.meshes:
             info = getattr(m, "ref_info", None)
             if info is None:
@@ -844,9 +854,27 @@ class Renderer:
             if np.any(p < m.lo - tolerance) or np.any(p > m.hi + tolerance):
                 continue
             volume = float(np.prod(np.maximum(m.hi - m.lo, 1.0)))
-            if best_volume is None or volume < best_volume:
-                best, best_volume = info, volume
+            # an object with a Light Placer entry before one without (the table under a candle)
+            rank = (0 if (len(info) > 3 and info[3]) else 1, volume)
+            if best_rank is None or rank < best_rank:
+                best, best_rank = info, rank
         return best
+
+    def lit_objects(self):
+        """Each surrounding object with a Light Placer entry once: (its box top, its ref_info)."""
+        boxes = {}
+        for m in self.meshes:
+            info = getattr(m, "ref_info", None)
+            if info is None or len(info) < 4 or not info[3]:
+                continue
+            b = boxes.get(info[0])
+            if b is None:
+                boxes[info[0]] = [m.lo.copy(), m.hi.copy(), info]
+            else:
+                b[0] = np.minimum(b[0], m.lo)
+                b[1] = np.maximum(b[1], m.hi)
+        return [(np.array([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, hi[2]]), info)
+                for lo, hi, info in boxes.values()]
 
     # -- overlays ------------------------------------------------------------------
 
@@ -863,7 +891,7 @@ class Renderer:
 
     def set_markers(self, inst):
         """(N,8): center xyz, scale, rgba."""
-        self.marker_count = 0 if inst is None else min(len(inst), MAX_LIGHTS * 4)
+        self.marker_count = 0 if inst is None else min(len(inst), MAX_MARKERS)
         if self.marker_count:
             self.marker_inst.write(np.ascontiguousarray(inst[:self.marker_count], "f4").tobytes())
 
@@ -925,10 +953,11 @@ class Renderer:
         self._set(self.flat_prog, "u_round", 0)
         ctx.enable(moderngl.BLEND)
         ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
-        if "scene" in self._lines:
+        clean = bool(opts.get("clean"))
+        if "scene" in self._lines and not clean:
             vao, _vbo, _n = self._lines["scene"]
             vao.render(moderngl.LINES)
-        if self.marker_count and opts.get("markers", True):
+        if self.marker_count and opts.get("markers", True) and not clean:
             ctx.disable(moderngl.BLEND)
             self._set(self.marker_prog, "u_viewproj", gl_mat(vp))
             self.marker_vao.render(moderngl.TRIANGLES, instances=self.marker_count)
@@ -951,15 +980,24 @@ class Renderer:
         ctx.enable(moderngl.BLEND)
         ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
         self._set(self.flat_prog, "u_viewproj", gl_mat(vp))
+        self._set(self.flat_prog, "u_viewport", (float(size[0]), float(size[1])))
         self._set(self.flat_prog, "u_round", 0)
-        if "xray" in self._lines:
+        if "xray" in self._lines and not clean:
             self._lines["xray"][0].render(moderngl.LINES)
-        if "points" in self._lines:
+        if "points" in self._lines and not clean:
             ctx.enable(moderngl.PROGRAM_POINT_SIZE)
             self._set(self.flat_prog, "u_point", 7.0)
             self._set(self.flat_prog, "u_round", 1)
             self._lines["points"][0].render(moderngl.POINTS)
-        if self.hud_tex is not None:
+        # the room's other lit objects: a click on a dot switches to that object
+        for key, size in (("room_rim", 13.0), ("room_dot", 8.0)):
+            if key in self._lines and not clean:
+                ctx.enable(moderngl.PROGRAM_POINT_SIZE)
+                ctx.point_size = size            # where the driver ignores the shader's size
+                self._set(self.flat_prog, "u_point", size)
+                self._set(self.flat_prog, "u_round", 1)
+                self._lines[key][0].render(moderngl.POINTS)
+        if self.hud_tex is not None and not clean:
             self.hud_tex.use(0)
             self._set(self.hud_prog, "u_tex", 0)
             self.hud_vao.render(moderngl.TRIANGLE_STRIP)

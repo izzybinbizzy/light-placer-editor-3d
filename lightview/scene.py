@@ -531,8 +531,11 @@ class World:
         if not np.isfinite(scale) or scale <= 1e-4:     # a damaged or zero scale: drawn at 1
             scale = 1.0
         out["scale"] = scale
-        inv = np.linalg.inv(refs.ref_matrix(ref["pos"], ref["rot"], scale))
+        world = refs.ref_matrix(ref["pos"], ref["rot"], scale)
+        out["world"] = world                          # the target's placement: carries the camera between objects
+        inv = np.linalg.inv(world)
         near = pl.around(ref, radius, limit)
+        lit_cache = {}                                # per call: the loaded files can change between builds
         by_model: dict[str, list] = {}
         for r in near:
             bk = pl.form_key(int(r["base"]))
@@ -541,7 +544,10 @@ class World:
                 continue
             entry = by_model.setdefault(model, ([], []))
             entry[0].append(inv @ refs.ref_matrix(r["pos"], r["rot"], r["scale"]))
-            entry[1].append((int(r["key"]), bk, model))      # what a click on this copy names
+            lit = lit_cache.get((bk, model))
+            if lit is None:
+                lit = lit_cache[(bk, model)] = bool(self.entries_for_object(bk, model))
+            entry[1].append((int(r["key"]), bk, model, lit))   # what a click on this copy names
         n = 0
         for model, (mats, infos) in by_model.items():
             nf, _origin, err = self.load_nif(model)

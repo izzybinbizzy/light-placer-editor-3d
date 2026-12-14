@@ -51,7 +51,7 @@ it, and the screen names the plugin that removed it (the game shows nothing ther
 
 Mouse: left drag orbits, a click on a light selects it (Esc clears it), a click on a placed object
 shows that object at that placement and opens its Light Placer entry in the editor's Lights window
-(one object after another in a room), a double-click zooms in on the
+(one object after another in a room; every object around it with a Light Placer entry in the loaded files carries a white dot - a click on a dot switches to it at once, the room and the camera staying exactly where they are; U hides every panel and marker for a clean picture of the scene), a double-click zooms in on the
 spot under the cursor; middle drag pans and a middle click centres the view on the spot; right
 drag pans and a right click opens a menu of the view's switches (each with its key); Alt or
 Ctrl + right drag zooms, the wheel zooms; the back / forward mouse buttons step the file's

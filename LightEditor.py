@@ -1949,6 +1949,7 @@ class LightPlacerApp(ctk.CTk):
         pick = self._first_entry_to_show()
         if pick is None:
             self._log("INFO", "3D viewer opened. Load a Light Placer file or folder to see its lights.")
+            self._viewer._let_viewer_come_forward()
             self._viewer.send({"cmd": "raise"})
             return
         self._view_in_3d(*pick)
