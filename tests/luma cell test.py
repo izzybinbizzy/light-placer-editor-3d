@@ -16,17 +16,19 @@ w = scene.World()
 w.set_source(src)
 pl = w.placements()
 cell = pl.form_int((PLUGIN, LOCAL))
-data, path = celllight.find_luma_cell(src, pl, cell)
-print("room file:", path)
-got = celllight.resolve(pl, w.records, cell, src)
+files = w.records.luma.files_for("Cell", (PLUGIN, LOCAL))
+path = files[-1][1] if files else None
+print("room files:", [f[1] for f in files])
+data = json.loads(open(path, "rb").read().decode("utf-8-sig")) if path else None
+got = celllight.resolve(pl, w.records, cell)
 if got is None or data is None:
     print("FAIL: nothing resolved" if got is None else "FAIL: no room file found")
     sys.exit(1)
 print("source:", got["source"], "| template:", got["template"], "| imagespace:", got["imagespace"], "| notes:", got["notes"])
 bad = []
 L = data.get("lighting") or {}
-tk = celllight.luma_link(data.get("lightTemplate"))
-ik = celllight.luma_link(data.get("imagespace"))
+tk = w.records.luma.link(data.get("lightTemplate", "null"), "LGTM")
+ik = w.records.luma.link(data.get("imagespace", "null"), "IMGS")
 if tk and w.records.get(tk) and got["template"] != w.records.get(tk)["edid"]:
     bad.append("template %s, the file names %s" % (got["template"], w.records.get(tk)["edid"]))
 if ik and w.records.get(ik) and got["imagespace"] != w.records.get(ik)["edid"]:

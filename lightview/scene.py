@@ -584,7 +584,7 @@ class World:
             note = " - starts disabled (a quest turns it on)"
         out["where"] = "cell %s at (%.0f, %.0f, %.0f)%s" % (pl.describe_cell(ref), *(float(x) for x in ref["pos"]), note)
         # an interior's own lighting: its template's and imagespace's parts too (an exterior's is its weather's)
-        out["cell_light"] = celllight.resolve(pl, self.records, int(ref["cell"]), self.source) if int(ref["world"]) < 0 else None
+        out["cell_light"] = celllight.resolve(pl, self.records, int(ref["cell"]), ref) if int(ref["world"]) < 0 else None
         out["exterior"] = int(ref["world"]) >= 0
         return out
 

@@ -61,7 +61,7 @@ LIGHT_FLAG_NAMES = [
     (LF_LINEAR, "Linear (CS)"),
 ]
 
-CACHE_VERSION = 6                # 6: lighting templates (LGTM) and imagespaces (IMGS) read too
+CACHE_VERSION = 7                # 7: the plugin's description (Luma Utility reads only "[Luma]" plugins' folders)
 
 
 def _zstr(b: bytes) -> str:
@@ -150,6 +150,7 @@ def read_plugin(path: str) -> dict:
         size, flags = struct.unpack_from("<II", head, 4)
         hdata = f.read(size)
         masters = [_zstr(d) for s, d in _subrecords(hdata) if s == b"MAST"]
+        description = next((_zstr(d) for s, d in _subrecords(hdata) if s == b"SNAM"), "")
         while True:
             gh = f.read(24)
             if len(gh) < 24:
@@ -184,7 +185,7 @@ def read_plugin(path: str) -> dict:
                         continue
                 edid, payload = _parse_record(sig, data)
                 recs.append((sig.decode("ascii", "replace"), fid, edid, payload))
-    return {"masters": masters, "flags": flags, "records": recs}
+    return {"masters": masters, "flags": flags, "records": recs, "description": description}
 
 
 class _PluginCache:
@@ -276,7 +277,8 @@ class Records:
             low = name.lower()
             is_light = bool(parsed["flags"] & FLAG_ESL) or low.endswith(".esl")
             (self.light if is_light else self.regular).append(low)
-            self.plugin_info[low] = {"name": name, "masters": parsed["masters"], "light": is_light}
+            self.plugin_info[low] = {"name": name, "masters": parsed["masters"], "light": is_light,
+                                     "luma": "[Luma]" in (parsed.get("description") or "")}
             masters = [m.lower() for m in parsed["masters"]]
             for sig, fid, edid, payload in parsed["records"]:
                 mi = fid >> 24
@@ -290,6 +292,9 @@ class Records:
                 if edid:
                     self.edids[edid.lower()] = key
         _CACHE.save()
+        # Luma Utility's changes to lights, lighting templates and imagespaces, as the game has them after loading
+        from . import luma
+        self.luma = luma.apply_forms(self, source)
 
     # -- lookups ---------------------------------------------------------------
 

@@ -24,8 +24,8 @@ import numpy as np
 
 from .vfs import cache_dir
 
-CACHE_VERSION = 6                # 6: each cell's lighting (XCLL), lighting template and imagespace
-MERGED_FORMAT = 3                # the merged load-order file's own layout (3: the cells' lighting)
+CACHE_VERSION = 7                # 7: room markers with their boxes and lighting (6: each cell's lighting)
+MERGED_FORMAT = 4                # the merged load-order file's own layout (4: room markers; 3: the cells' lighting)
 UDR_Z = -30000.0                 # xEdit's undelete-and-disable parks a removed reference here, initially disabled
 FLAG_DELETED = 0x20
 FLAG_DISABLED = 0x800
@@ -39,13 +39,18 @@ NAME_LEN = 64
 
 _DT = np.dtype([("ref", "<u4"), ("base", "<u4"), ("cell", "<u4"), ("world", "<u4"),
                 ("pos", "<f4", 3), ("rot", "<f4", 3), ("scale", "<f4"), ("flags", "<u4")])
-XCLL_SIZE = 92                   # a cell's lighting (SSE); an older 64-byte one is kept as far as it goes
+ROOM_MARKER = 0x1F               # Skyrim.esm's RoomMarker static (LumaUtil ObjectRef.h IsValid: base 0x1F)
+# every room marker: its box (half sizes) and its own lighting template / imagespace (raw ids, 0 = none)
+_ROOM_DT = np.dtype([("ref", "<u4"), ("base", "<u4"), ("cell", "<u4"), ("pos", "<f4", 3), ("rot", "<f4", 3),
+                     ("scale", "<f4"), ("half", "<f4", 3), ("data", "u1"), ("ltmp", "<u4"), ("xcim", "<u4")])
+XCLL_SIZE = 92                  # a cell's lighting (SSE); an older 64-byte one is kept as far as it goes
 CELL_INTERIOR = 0x01             # CELL DATA: the cell is an interior
 # every CELL: its grid spot (exteriors) and editor ID; xy = 0 for an interior. Interiors also keep their
 # lighting as the plugin wrote it: XCLL's bytes (lsize of them), the lighting template (LTMP) and the
 # imagespace (XCIM), raw form ids (0 = none)
 _CELL_DT = np.dtype([("cell", "<u4"), ("x", "<i4"), ("y", "<i4"), ("xy", "u1"), ("edid", "S%d" % NAME_LEN),
-                     ("inside", "u1"), ("xcll", "u1", XCLL_SIZE), ("lsize", "u1"), ("ltmp", "<u4"), ("xcim", "<u4")])
+                     ("inside", "u1"), ("xcll", "u1", XCLL_SIZE), ("lsize", "u1"), ("ltmp", "<u4"), ("xcim", "<u4"),
+                     ("cflags", "<u2")])
 # every LAND: its place in the plugin, read only when drawn
 _LAND_DT = np.dtype([("land", "<u4"), ("cell", "<u4"), ("world", "<u4"), ("flags", "<u4"), ("at", "<u8")])
 # every WRLD: its parent worldspace and what it takes from it
@@ -90,7 +95,10 @@ def _body(buf, body, size, flags):
     return data
 
 
-def _parse_refr(data: bytes):
+def _parse_refr(data: bytes, room=None):
+    """(base, position, rotation, scale); a room marker's own parts go into `room` when it is given: its box
+    (XPRM: half sizes, a box type), whether it carries room data (XRMR / LNAM / INAM) and its lighting template
+    (LNAM) and imagespace (INAM), raw form ids."""
     base = 0
     pos = rot = None
     scale = 1.0
@@ -102,12 +110,21 @@ def _parse_refr(data: bytes):
             pos, rot = v[:3], v[3:]
         elif sig == b"XSCL" and len(d) >= 4:
             scale = struct.unpack_from("<f", d)[0]
+        elif room is not None:
+            if sig == b"XPRM" and len(d) >= 12:
+                room["half"] = struct.unpack_from("<3f", d)
+            elif sig in (b"XRMR", b"LNAM", b"INAM"):
+                room["data"] = 1
+                if sig == b"LNAM" and len(d) >= 4:
+                    room["ltmp"] = struct.unpack_from("<I", d)[0]
+                elif sig == b"INAM" and len(d) >= 4:
+                    room["xcim"] = struct.unpack_from("<I", d)[0]
     return base, pos, rot, scale
 
 
 def read_refs(path: str):
     """(masters, REFRs, CELLs, LANDs, WRLDs) of one plugin."""
-    out = {"rows": [], "cells": [], "lands": [], "worlds": []}
+    out = {"rows": [], "cells": [], "lands": [], "worlds": [], "rooms": []}
     with open(path, "rb") as f:
         buf = f.read()
     if buf[:4] != b"TES4" or len(buf) < 24:
@@ -131,7 +148,8 @@ def read_refs(path: str):
     cells = np.array(out["cells"], dtype=_CELL_DT) if out["cells"] else np.zeros(0, dtype=_CELL_DT)
     lands = np.array(out["lands"], dtype=_LAND_DT) if out["lands"] else np.zeros(0, dtype=_LAND_DT)
     worlds = np.array(out["worlds"], dtype=_WRLD_DT) if out["worlds"] else np.zeros(0, dtype=_WRLD_DT)
-    return masters, rows, cells, lands, worlds
+    rooms = np.array(out["rooms"], dtype=_ROOM_DT) if out["rooms"] else np.zeros(0, dtype=_ROOM_DT)
+    return masters, rows, cells, lands, worlds, rooms
 
 
 def _walk(buf, pos, end, world, cell, out):
@@ -160,9 +178,14 @@ def _walk(buf, pos, end, world, cell, out):
             data = _body(buf, body, size, flags)
             if data is None:
                 continue
-            base, p, r, s = _parse_refr(data)
+            room = {} if b"XPRM" in data else None
+            base, p, r, s = _parse_refr(data, room)
             if p is not None:
                 out["rows"].append((fid, base, cell, world, p, r, s, flags))
+                # a room marker (the RoomMarker base, 0x1F of the first file) with a box: kept for the rooms' lighting
+                if room and "half" in room and (base & 0xFFFFFF) == ROOM_MARKER:
+                    out["rooms"].append((fid, base, cell, p, r, s, room["half"], room.get("data", 0),
+                                         room.get("ltmp", 0), room.get("xcim", 0)))
         elif sig == b"LAND" and world:
             out["lands"].append((fid, cell, world, flags, body - 24))
         elif sig == b"CELL":
@@ -177,7 +200,8 @@ def _walk(buf, pos, end, world, cell, out):
             out["cells"].append((fid, x, y, 1 if xy is not None else 0, _name(_sub(data, b"EDID", 1)), inside,
                                  tuple(xcll.ljust(XCLL_SIZE, b"\0")), len(xcll),
                                  struct.unpack_from("<I", ltmp)[0] if ltmp else 0,
-                                 struct.unpack_from("<I", xcim)[0] if xcim else 0))
+                                 struct.unpack_from("<I", xcim)[0] if xcim else 0,
+                                 (cflags[0] | (cflags[1] << 8 if len(cflags) > 1 else 0)) if cflags else 0))
         elif sig == b"WRLD":
             data = _body(buf, body, size, flags) or b""
             parent = _sub(data, b"WNAM", 4)
@@ -292,6 +316,9 @@ def _order_stamp(order: list, paths: list) -> str:
     return "%08x-%d" % (crc, len(order))
 
 
+_ROOM_GDT = np.dtype([("key", "<i8"), ("base", "<i8"), ("cell", "<i8"), ("pos", "<f4", 3), ("rot", "<f4", 3),
+                      ("scale", "<f4"), ("half", "<f4", 3), ("data", "u1"), ("ltmp", "<i8"), ("xcim", "<i8")])
+
 _ROW_DT = np.dtype([("key", "<i8"), ("base", "<i8"), ("cell", "<i8"), ("world", "<i8"),
                     ("pos", "<f4", 3), ("rot", "<f4", 3), ("scale", "<f4"), ("flags", "<u4"), ("src", "<i4")])
 
@@ -316,15 +343,15 @@ def _cached(path: str):
         try:
             with np.load(f, allow_pickle=False) as z:
                 if np.array_equal(z["stamp"], stamp):
-                    return ([str(x) for x in z["masters"]], z["refs"], z["cells"], z["lands"], z["worlds"])
+                    return ([str(x) for x in z["masters"]], z["refs"], z["cells"], z["lands"], z["worlds"], z["rooms"])
         except (OSError, ValueError, KeyError):
             pass
     tables = read_refs(path)
-    masters, rows, cells, lands, worlds = tables
+    masters, rows, cells, lands, worlds, rooms = tables
     tmp = f[:-4] + " tmp %d.npz" % os.getpid()        # two viewers never share a half-written file
     try:
         np.savez(tmp, stamp=stamp, masters=np.array(masters, dtype=str), refs=rows, cells=cells,
-                 lands=lands, worlds=worlds)
+                 lands=lands, worlds=worlds, rooms=rooms)
         os.replace(tmp, f)
     except OSError:
         try:
@@ -351,7 +378,7 @@ class Placements:
         if self._load_merged(stamp):
             return
         self.masters, self.paths = {}, {}
-        parts, cparts, lparts, wparts = [], [], [], []
+        parts, cparts, lparts, wparts, rparts = [], [], [], [], []
         total = len(source.plugins)
         for i, name in enumerate(source.plugins):
             if progress and (i % 10 == 0 or i == total - 1):
@@ -360,7 +387,7 @@ class Placements:
             if not path:
                 continue
             try:
-                masters, t, ct, lt, wt = _cached(path)
+                masters, t, ct, lt, wt, rt = _cached(path)
             except (OSError, ValueError, struct.error):
                 continue
             own = self.index[name.lower()]
@@ -382,9 +409,9 @@ class Placements:
             if len(ct):
                 c = np.zeros(len(ct), dtype=[("cell", "<i8"), ("x", "<i4"), ("y", "<i4"), ("xy", "u1"),
                                              ("edid", "S%d" % NAME_LEN), ("inside", "u1"), ("xcll", "u1", XCLL_SIZE),
-                                             ("lsize", "u1"), ("ltmp", "<i8"), ("xcim", "<i8")])
+                                             ("lsize", "u1"), ("ltmp", "<i8"), ("xcim", "<i8"), ("cflags", "<u2")])
                 c["cell"], c["x"], c["y"], c["xy"], c["edid"] = glob(ct["cell"]), ct["x"], ct["y"], ct["xy"], ct["edid"]
-                c["inside"], c["xcll"], c["lsize"] = ct["inside"], ct["xcll"], ct["lsize"]
+                c["inside"], c["xcll"], c["lsize"], c["cflags"] = ct["inside"], ct["xcll"], ct["lsize"], ct["cflags"]
                 c["ltmp"] = np.where(ct["ltmp"] == 0, -1, glob(ct["ltmp"]))
                 c["xcim"] = np.where(ct["xcim"] == 0, -1, glob(ct["xcim"]))
                 cparts.append(c)
@@ -401,6 +428,13 @@ class Placements:
                 wg["parent"] = np.where(wt["parent"] == 0, -1, glob(wt["parent"]))
                 wg["pflags"], wg["edid"] = wt["pflags"], wt["edid"]
                 wparts.append(wg)
+            if len(rt):
+                rg = np.zeros(len(rt), dtype=_ROOM_GDT)
+                rg["key"], rg["base"], rg["cell"] = glob(rt["ref"]), glob(rt["base"]), glob(rt["cell"])
+                rg["pos"], rg["rot"], rg["scale"], rg["half"], rg["data"] = rt["pos"], rt["rot"], rt["scale"], rt["half"], rt["data"]
+                rg["ltmp"] = np.where(rt["ltmp"] == 0, -1, glob(rt["ltmp"]))
+                rg["xcim"] = np.where(rt["xcim"] == 0, -1, glob(rt["xcim"]))
+                rparts.append(rg)
         self.removed = np.zeros(0, dtype=_ROW_DT)       # the placement before the removal, per removed key
         if parts:
             every = np.concatenate(parts)
@@ -418,10 +452,19 @@ class Placements:
         else:
             allr = np.zeros(0, dtype=_ROW_DT)
         self.refs = allr
+        # room markers: the last plugin's version of each, the ones still placed, RoomMarker bases only
+        room_base = self.form_int(("skyrim.esm", ROOM_MARKER))
+        self.rooms = np.zeros(0, dtype=_ROOM_GDT)
+        if rparts and room_base is not None:
+            rr = np.concatenate(rparts)[::-1]
+            _u, first = np.unique(rr["key"], return_index=True)
+            rr = rr[first]
+            self.rooms = rr[(rr["base"] == room_base) & np.isin(rr["key"], allr["key"])]
         # cells and worldspaces: later plugins override earlier ones
         self.cell_xy, self.cell_name = {}, {}
         # an interior's lighting as the last plugin to touch the cell wrote it: (XCLL bytes, template, imagespace)
         self.cell_light = {}
+        self.cell_flags = {}             # an interior's DATA flags (0x100 = uses sky lighting)
         for c in cparts:
             for k, (cell, x, y, has, edid) in enumerate(zip(c["cell"].tolist(), c["x"].tolist(), c["y"].tolist(),
                                                             c["xy"].tolist(), c["edid"].tolist())):
@@ -431,8 +474,10 @@ class Placements:
                     self.cell_name[cell] = edid.decode("cp1252", "replace")
                 if c["inside"][k]:
                     self.cell_light[cell] = (bytes(c["xcll"][k][:int(c["lsize"][k])]), int(c["ltmp"][k]), int(c["xcim"][k]))
+                    self.cell_flags[cell] = int(c["cflags"][k])
                 else:
                     self.cell_light.pop(cell, None)
+                    self.cell_flags.pop(cell, None)
         self.worlds = {}            # world -> (parent or -1, parent flags, editor ID)
         for w in wparts:
             for world, parent, pf, edid in zip(w["world"].tolist(), w["parent"].tolist(),
@@ -496,6 +541,7 @@ class Placements:
             "stamp": np.array([stamp]),
             "refs": self.refs,
             "removed": self.removed,
+            "rooms": self.rooms,
             "ground_keys": np.array(g_keys, np.int64).reshape(-1, 3),
             "ground_vals": np.array(g_vals, np.int64).reshape(-1, 2),
             "worlds_keys": np.array(w_keys, np.int64),
@@ -511,6 +557,7 @@ class Placements:
             "light_size": np.array([len(self.cell_light[k][0]) for k in l_keys], np.int64),
             "light_ltmp": np.array([self.cell_light[k][1] for k in l_keys], np.int64),
             "light_xcim": np.array([self.cell_light[k][2] for k in l_keys], np.int64),
+            "light_flags": np.array([self.cell_flags.get(k, 0) for k in l_keys], np.int64),
             "land_worlds": np.array(sorted(self.worlds_with_land), np.int64),
             "plugin_ids": np.array(order_ids, np.int64),
             "plugin_paths": np.array([self.paths[i] for i in order_ids], dtype=str),
@@ -538,6 +585,7 @@ class Placements:
                     return False
                 self.refs = z["refs"]
                 self.removed = z["removed"]
+                self.rooms = z["rooms"]
                 self.ground = {(int(a), int(b), int(c)): (int(o), int(at))
                                for (a, b, c), (o, at) in zip(z["ground_keys"].tolist(), z["ground_vals"].tolist())}
                 self.worlds = {int(k): (int(p), int(fl), str(nm)) for k, p, fl, nm in zip(
@@ -548,6 +596,7 @@ class Placements:
                 self.cell_light = {int(k): (bytes(raw[:int(n)]), int(t), int(i)) for k, raw, n, t, i in zip(
                     z["light_keys"].tolist(), z["light_xcll"], z["light_size"].tolist(), z["light_ltmp"].tolist(),
                     z["light_xcim"].tolist())}
+                self.cell_flags = dict(zip(z["light_keys"].tolist(), z["light_flags"].tolist()))
                 self.worlds_with_land = set(z["land_worlds"].tolist())
                 ids = z["plugin_ids"].tolist()
                 self.paths = dict(zip(ids, z["plugin_paths"].tolist()))
@@ -674,6 +723,24 @@ class Placements:
                 return w
             w = parent
         return world
+
+    def room_at(self, ref):
+        """The room marker whose box holds `ref`'s position in its interior cell (the smallest when boxes overlap),
+        or None. A box is the marker's XPRM half sizes, turned and scaled as the marker is placed."""
+        if int(ref["world"]) >= 0 or not len(self.rooms):
+            return None
+        rows = self.rooms[self.rooms["cell"] == int(ref["cell"])]
+        best, best_vol = None, None
+        p = np.asarray(ref["pos"], float)
+        for r in rows:
+            m = ref_matrix(r["pos"], r["rot"], 1.0)
+            local = m[:3, :3].T @ (p - m[:3, 3])
+            half = np.abs(np.asarray(r["half"], float)) * float(r["scale"] if r["scale"] > 0 else 1.0)
+            if np.all(np.abs(local) <= half + 1e-3):
+                vol = float(np.prod(half))
+                if best is None or vol < best_vol:
+                    best, best_vol = r, vol
+        return best
 
     def describe_cell(self, ref) -> str:
         cell = int(ref["cell"])

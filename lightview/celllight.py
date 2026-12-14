@@ -1,6 +1,7 @@
 """
-An interior's own lighting, as the game takes it for the cell: the cell's lighting (XCLL), each part
-it inherits from its lighting template (LTMP -> LGTM), and its imagespace (XCIM -> IMGS).
+An interior's own lighting, as the game has it for a place in the cell: the cell's lighting (XCLL), each part
+it inherits from its lighting template, and its imagespace - after Luma Utility's room files (luma.py), and in a
+room whose room marker carries its own template or imagespace, that room's.
 
 XCLL (92 bytes in SSE, read off Skyrim.esm: 589 of 590 interiors): ambient color, directional
 color, fog near color (RGBA bytes each), fog near, fog far (floats), directional rotation XY and Z
@@ -12,16 +13,18 @@ the same layout without the ambient colors and flags (its directional ambient is
 The directional ambient colors are named by the way the light travels: the day colors of every
 weather in Skyrim.esm have Z- (the sky's light, coming down) about twice as bright as Z+, so Z- is
 what a surface facing up receives. The viewer's shading uses them that way: a normal facing +A gets
-the A- color.
+the A- color. Luma's files name them max (the + side) and min (the - side).
+
+Room markers (Skyrim.esm: 3,441, 593 with a template, 83 with an imagespace) are boxes: XPRM holds half sizes
+(92,000 of 98,000 references of 80 room cells fall inside a box read as half sizes, 26,000 as whole sizes).
 """
 from __future__ import annotations
 
-import json
 import math
-import os
 import struct
 
-# XCLL inherit flags: a set bit = that part comes from the lighting template
+from . import luma as lumamod
+
 INHERIT_AMBIENT = 0x001
 INHERIT_DIRECTIONAL = 0x002
 INHERIT_FOG_COLOR = 0x004
@@ -32,6 +35,11 @@ INHERIT_FADE = 0x040
 INHERIT_CLIP = 0x080
 INHERIT_FOG_POWER = 0x100
 INHERIT_FOG_MAX = 0x200
+
+_INHERITED = ((INHERIT_AMBIENT, ("ambient", "cube")), (INHERIT_DIRECTIONAL, ("directional",)),
+              (INHERIT_FOG_COLOR, ("fog_near_color", "fog_far_color")), (INHERIT_FOG_NEAR, ("fog_near",)),
+              (INHERIT_FOG_FAR, ("fog_far",)), (INHERIT_ROTATION, ("rot_xy", "rot_z")), (INHERIT_FADE, ("fade",)),
+              (INHERIT_CLIP, ("clip",)), (INHERIT_FOG_POWER, ("fog_power",)), (INHERIT_FOG_MAX, ("fog_max",)))
 
 
 def _rgb(raw: bytes, at: int):
@@ -70,123 +78,26 @@ def _fields(raw: bytes, dalc: bytes | None = None) -> dict:
     }
 
 
-# ---- Luma Utility: room files that replace a cell's lighting, template and imagespace in game
-# Luma\Cell\<plugin that must be loaded>\<plugin that defines the cell>\<local id, hex>.json (Lumina's own and every
-# Lumina patch are laid out so: codeberg laminin/lumina-patches Guide/readme.md section 4). Luma Utility applies
-# them when the cell is set up (its log: "Installed InitCell Hook"), over what the plugins wrote.
-
-_LUMA_INHERIT = {"AmbientColor": INHERIT_AMBIENT, "DirectionalColor": INHERIT_DIRECTIONAL, "FogColor": INHERIT_FOG_COLOR,
-                 "FogNear": INHERIT_FOG_NEAR, "FogFar": INHERIT_FOG_FAR, "DirectionalRotation": INHERIT_ROTATION,
-                 "DirectionalFade": INHERIT_FADE, "ClipDistance": INHERIT_CLIP, "FogPower": INHERIT_FOG_POWER,
-                 "FogMax": INHERIT_FOG_MAX, "LightFadeDistance": 0x400}
-
-
-def _luma_rgb(c, default=(0.0, 0.0, 0.0)):
-    if not isinstance(c, dict):
-        return default
-    try:
-        return tuple(max(0.0, min(float(c.get(k, 0)), 255.0)) / 255.0 for k in ("red", "green", "blue"))
-    except (TypeError, ValueError):
-        return default
-
-
-def _num(v, default):
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return default
-
-
-def luma_link(text):
-    """Luma's form link '<local id hex>:<plugin>' as a form key, or None."""
-    if not isinstance(text, str) or ":" not in text:
-        return None
-    a, b = text.split(":", 1)
-    try:
-        return (b.strip().lower(), int(a.strip(), 16) & 0xFFFFFF)
-    except ValueError:
-        return None
-
-
-def find_luma_cell(source, placements, cell: int):
-    """(the room file's parsed JSON, its path) for `cell`, or (None, None). Of several room files for one cell, the
-    one under the plugin latest in the load order counts (the same path in two mods: the higher mod wins, as for
-    every loose file)."""
-    if source is None or not hasattr(source, "list_loose"):
-        return None, None
-    ck = placements.form_key(cell)
-    if ck is None:
-        return None, None
-    cache = placements.__dict__.setdefault("_luma_dirs", {})
-    owners = cache.get("")
-    if owners is None:
-        owners = cache[""] = source.list_loose("Luma\\Cell")
-    best = None
-    for low, (real, _full) in owners.items():
-        rank = placements.index.get(low)
-        if rank is None:                              # its plugin is not loaded: Luma leaves the file alone
-            continue
-        key = (low, ck[0])
-        files = cache.get(key)
-        if files is None:
-            files = {}
-            for n, (rn, full) in source.list_loose("Luma\\Cell\\%s\\%s" % (real, ck[0])).items():
-                if n.endswith(".json"):
-                    try:
-                        files[int(n[:-5], 16)] = full
-                    except ValueError:
-                        pass
-            cache[key] = files
-        path = files.get(ck[1])
-        if path and (best is None or rank > best[0]):
-            best = (rank, path)
-    if best is None:
-        return None, None
-    try:
-        with open(best[1], "rb") as f:
-            data = json.loads(f.read().decode("utf-8-sig"))
-    except (OSError, ValueError):
-        return None, best[1]
-    return (data if isinstance(data, dict) else None), best[1]
-
-
-def _luma_fields(lighting: dict, base: dict | None) -> tuple:
-    """(fields, inherit flags) of a Luma room file's lighting block, over `base` (the plugin's own) for what it leaves out."""
-    b = dict(base) if base else _fields(b"")
-    out = dict(b)
-    for js, key in (("ambient", "ambient"), ("directional", "directional"), ("fogColorNear", "fog_near_color"),
-                    ("fogColorFar", "fog_far_color")):
-        if js in lighting:
-            out[key] = _luma_rgb(lighting[js], b[key])
-    for js, key in (("fogNear", "fog_near"), ("fogFar", "fog_far"), ("fogMax", "fog_max"), ("fogPower", "fog_power"),
-                    ("directionalFade", "fade"), ("clipDist", "clip"), ("directionalXY", "rot_xy"), ("directionalZ", "rot_z")):
-        if js in lighting:
-            out[key] = _num(lighting[js], b[key])
-    dal = (lighting.get("directionalAmbientLightingColors") or {}).get("directional")
-    if isinstance(dal, dict):
-        cube = []
-        for axis in ("x", "y", "z"):
-            ax = dal.get(axis) or {}
-            cube += [_luma_rgb(ax.get("max")), _luma_rgb(ax.get("min"))]   # max = the + side (X+), min = the - side
-        out["cube"] = cube
-    flags = 0
-    inh = lighting.get("inherit")
-    if isinstance(inh, dict):
-        for name, bit in _LUMA_INHERIT.items():
-            if inh.get(name):
-                flags |= bit
-    return out, flags
+def template_fields(rec: dict) -> dict:
+    """A lighting template's fields: Luma's changed ones (luma.py) or its own DATA + DALC."""
+    if rec.get("tmpl_fields"):
+        return rec["tmpl_fields"]
+    return _fields(rec.get("lgtm") or b"", rec.get("dalc") or b"")
 
 
 def _edid(records, key) -> str:
     rec = records.get(key) if key is not None else None
-    return (rec or {}).get("edid") or ("%06X" % key[1] if key else "")
+    if rec and rec.get("edid"):
+        return rec["edid"]
+    if not key:
+        return ""
+    name = getattr(records, "plugin_info", {}).get(key[0], {}).get("name", key[0])
+    return "%06X:%s" % (key[1], name)
 
 
-def resolve(placements, records, cell: int, source=None) -> dict | None:
-    """The lighting the game gives interior `cell` (a merged form int), or None for an exterior or a
-    cell none of whose lighting is known. A Luma Utility room file for the cell replaces what the plugins
-    wrote (its lighting block, template and imagespace). Colors are 0..1 as stored (bytes / 255)."""
+def resolve(placements, records, cell: int, ref=None) -> dict | None:
+    """The lighting the game gives interior `cell` (a merged form int) at `ref`'s place, or None for an exterior
+    or a cell none of whose lighting is known. Colors are 0..1 as stored (bytes / 255)."""
     entry = getattr(placements, "cell_light", {}).get(int(cell))
     if entry is None:
         return None
@@ -195,51 +106,91 @@ def resolve(placements, records, cell: int, source=None) -> dict | None:
     flags = struct.unpack_from("<I", xcll, 88)[0] if len(xcll) >= 92 else 0
     tkey = placements.form_key(ltmp) if ltmp >= 0 else None
     ikey = placements.form_key(xcim) if xcim >= 0 else None
-    luma, luma_path = find_luma_cell(source, placements, cell)
-    source_note = ""
-    if luma_path and luma is None:
-        source_note = "its Luma room file does not read"
-    if luma is not None:
-        parts = os.path.normpath(luma_path).split(os.sep)
-        source_note = "Luma room file" + (" of %s" % parts[-6] if len(parts) >= 6 else "")
-        if isinstance(luma.get("lighting"), dict):
-            own, flags = _luma_fields(luma["lighting"], own)
-        if "lightTemplate" in luma:
-            tkey = luma_link(luma["lightTemplate"])
-        if "imagespace" in luma:
-            ikey = luma_link(luma["imagespace"])
+    cflags = {"UsesSkyLighting": bool(getattr(placements, "cell_flags", {}).get(int(cell), 0) & 0x100)}
+    notes, sources = [], []
+    idx = getattr(records, "luma", None)
+    # Luma's room files, every owner's in load order (luma.py; LumaUtil Config/Cell.h)
+    if idx is not None:
+        for owner, path in idx.files_for("Cell", placements.form_key(int(cell))):
+            js = idx.load(path)
+            if js is None:
+                notes.append("a Luma room file does not read, so the game skips it: %s" % lumamod.short(path))
+                continue
+            try:
+                o2, f2, t2, i2, c2 = (dict(own) if own else _fields(b"")), flags, tkey, ikey, dict(cflags)
+                if "flags" in js:
+                    for k, v in lumamod._obj(js["flags"]).items():
+                        c2[k] = lumamod._b(v)
+                if "lighting" in js:
+                    f2 = lumamod.apply_interior(o2, f2, js["lighting"])
+                if "lightTemplate" in js:
+                    k2 = idx.link(js["lightTemplate"], "LGTM")
+                    t2 = k2 if k2 is not None else t2
+                if "imagespace" in js:
+                    k2 = idx.link(js["imagespace"], "IMGS")
+                    i2 = k2 if k2 is not None else i2
+                if "skylight" in js:
+                    lumamod._str(js["skylight"])
+                    c2["_skylight"] = js["skylight"]
+            except lumamod.Bad as e:
+                notes.append("a Luma room file the game skips (%s): %s" % (e, lumamod.short(path)))
+                continue
+            own = o2 if ("lighting" in js or own is not None) else own
+            flags, tkey, ikey, cflags = f2, t2, i2, c2
+            sources.append(lumamod.short(path))
+    # the room the place stands in: its marker's own template / imagespace, then Luma's room bound files over them
+    room_note = ""
+    room = placements.room_at(ref) if ref is not None and hasattr(placements, "room_at") else None
+    if room is not None:
+        r_t = placements.form_key(int(room["ltmp"])) if int(room["ltmp"]) >= 0 else None
+        r_i = placements.form_key(int(room["xcim"])) if int(room["xcim"]) >= 0 else None
+        has_data = bool(room["data"])
+        if idx is not None:
+            for owner, path in idx.files_for("ObjectReference", placements.form_key(int(room["key"]))):
+                js = idx.load(path)
+                if js is None or "roomBound" not in js:
+                    continue
+                try:
+                    rb = lumamod._obj(js["roomBound"])
+                    add = lumamod._b(rb["addIfMissing"]) if "addIfMissing" in rb else False
+                    if not (has_data or add):
+                        continue
+                    # ExtraRoomRefData::Apply: a link that finds nothing clears the room's own
+                    if "lightingTemplate" in rb:
+                        r_t = idx.link(rb["lightingTemplate"], "LGTM")
+                    if "imageSpace" in rb:
+                        r_i = idx.link(rb["imageSpace"], "IMGS")
+                    has_data = True
+                    sources.append(lumamod.short(path))
+                except lumamod.Bad as e:
+                    notes.append("a Luma room bound file the game skips (%s): %s" % (e, lumamod.short(path)))
+        if has_data and (r_t is not None or r_i is not None):
+            room_note = "room %s" % _edid(records, placements.form_key(int(room["key"])))
+            if r_t is not None:
+                tkey = r_t
+            if r_i is not None:
+                ikey = r_i
     trec = records.get(tkey) if tkey is not None else None
-    tmpl = None
-    if trec is not None and trec.get("sig") == "LGTM" and trec.get("lgtm"):
-        tmpl = _fields(trec["lgtm"], trec.get("dalc") or b"")
+    tmpl = template_fields(trec) if trec is not None and trec.get("sig") == "LGTM" else None
     if own is None and tmpl is None:
         return None
     if own is None:                        # no lighting of its own: the template's whole
         flags, own = 0xFFFFFFFF, tmpl
     out = dict(own)
-    notes = []
     if tmpl is not None:
-        for bit, names in ((INHERIT_AMBIENT, ("ambient", "cube")), (INHERIT_DIRECTIONAL, ("directional",)),
-                           (INHERIT_FOG_COLOR, ("fog_near_color", "fog_far_color")),
-                           (INHERIT_FOG_NEAR, ("fog_near",)), (INHERIT_FOG_FAR, ("fog_far",)),
-                           (INHERIT_ROTATION, ("rot_xy", "rot_z")), (INHERIT_FADE, ("fade",)),
-                           (INHERIT_CLIP, ("clip",)), (INHERIT_FOG_POWER, ("fog_power",)),
-                           (INHERIT_FOG_MAX, ("fog_max",))):
+        for bit, names in _INHERITED:
             if flags & bit:
                 for n in names:
                     out[n] = tmpl[n]
     elif tkey is not None:
         notes.append("its lighting template is not in the load order")
-    # no directional ambient set: the plain ambient color all round
-    if not any(sum(c) > 0 for c in out["cube"]):
+    if not any(sum(c) > 0 for c in out["cube"]):        # no directional ambient set: the plain ambient all round
         out["cube"] = [out["ambient"]] * 6
     a, e = math.radians(out["rot_xy"]), math.radians(out["rot_z"])
     # toward the light: XY from north, clockwise (+X east, +Y north); Z up from the horizon
     out["direction"] = (math.sin(a) * math.cos(e), math.cos(a) * math.cos(e), math.sin(e))
     out["template"] = _edid(records, tkey) if tkey is not None else ""
-    out["imagespace"] = ""
-    out["cinematic"] = (1.0, 1.0, 1.0)
-    out["tint"] = (0.0, 0.0, 0.0, 0.0)
+    out["imagespace"], out["cinematic"], out["tint"] = "", (1.0, 1.0, 1.0), (0.0, 0.0, 0.0, 0.0)
     irec = records.get(ikey) if ikey is not None else None
     if irec is not None and irec.get("sig") == "IMGS":
         out["imagespace"] = _edid(records, ikey)
@@ -247,6 +198,12 @@ def resolve(placements, records, cell: int, source=None) -> dict | None:
         out["tint"] = tuple(irec.get("tint") or (0.0, 0.0, 0.0, 0.0))
     elif ikey is not None:
         notes.append("its imagespace is not in the load order")
-    out["source"] = source_note
+    if cflags.get("UsesSkyLighting"):
+        notes.append("the cell uses sky lighting: the weather lights it in game, which the viewer does not draw")
+    out["room"] = room_note
+    out["sources"] = sources
+    mods = list(dict.fromkeys(s.split(":")[0] for s in sources))
+    out["source"] = ("Luma: " + "; ".join(mods)) if mods else ""
     out["notes"] = notes
+    out["flags"] = flags
     return out

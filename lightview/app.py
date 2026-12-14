@@ -1253,7 +1253,7 @@ class Viewer:
                         ctx["which"] + 1, ctx["count"], ctx["where"], ctx["objects"], WORLD_RADIUS), hud.TEXT)
                     cl = ctx.get("cell_light")
                     if cl and self.opts.get("cell_light", True):
-                        parts = ([cl["source"]] if cl.get("source") else []) + [
+                        parts = ([cl["source"]] if cl.get("source") else []) + ([cl["room"]] if cl.get("room") else []) + [
                                  "template %s" % cl["template"] if cl["template"] else "the cell's own lighting",
                                  "imagespace %s" % cl["imagespace"] if cl["imagespace"] else "no imagespace"]
                         left.add("   room lighting (I): %s" % ", ".join(parts + cl.get("notes", [])), hud.DIM)
@@ -1620,6 +1620,8 @@ def main(argv=None):
     ap.add_argument("--mo2-ini")
     ap.add_argument("--mo2-profile")
     ap.add_argument("--data-dir")
+    ap.add_argument("--extra-mod", help="picture tests: one more mod folder on top of the load order")
+    ap.add_argument("--extra-plugins", help="picture tests: that mod's plugins, a.esp|b.esp")
     ap.add_argument("--all", action="store_true", help="show every loaded file's groups for the object")
     ap.add_argument("--shot", help="render one picture to this PNG and exit")
     ap.add_argument("--shot-size", default="1280x800")
@@ -1655,7 +1657,7 @@ def main(argv=None):
         except OSError:
             _OUT = None
     v = Viewer(visible=not hidden, standalone=not args.ipc)
-    for k in ("mo2_ini", "mo2_profile", "data_dir"):
+    for k in ("mo2_ini", "mo2_profile", "data_dir", "extra_mod", "extra_plugins"):
         if getattr(args, k):
             v.settings[k] = getattr(args, k)
     if args.all:

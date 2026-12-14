@@ -581,8 +581,18 @@ def from_data_folder(data_dir: str) -> DataSource:
 
 def auto_source(json_path: str | None, settings: dict | None = None) -> DataSource | None:
     """Pick the data source: an explicit setting wins, else the MO2 instance or Data
-    folder the JSON file lives in."""
+    folder the JSON file lives in. `extra_mod` (picture tests): one more mod folder on top of every other, its
+    `extra_plugins` ("a.esp|b.esp") at the end of the load order - nothing is written anywhere."""
     settings = settings or {}
+    if settings.get("extra_mod"):
+        base = auto_source(json_path, {k: v for k, v in settings.items() if k not in ("extra_mod", "extra_plugins")})
+        if base is None:
+            return None
+        mod = os.path.normpath(settings["extra_mod"])
+        return DataSource(label=base.label + " + " + os.path.basename(mod),
+                          loose_roots=[(os.path.basename(mod), mod)] + list(base.loose_roots),
+                          archive_names=list(base.archive_names),
+                          plugins=list(base.plugins) + [p for p in (settings.get("extra_plugins") or "").split("|") if p])
     if settings.get("mo2_ini") and os.path.isfile(settings["mo2_ini"]):
         return from_mo2(settings["mo2_ini"], settings.get("mo2_profile") or None)
     if settings.get("data_dir") and os.path.isdir(settings["data_dir"]):
