@@ -21,6 +21,7 @@ import json
 import math
 import os
 import collections
+import copy
 import queue
 import sys
 import threading
@@ -30,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from . import dds, gfx, hud, placer, scene, vfs
+from . import dds, esp, gfx, hud, placer, scene, vfs
 
 WORLD_RADIUS = 2048          # how far around the placement the surroundings reach (game units)
 WORLD_LIMIT = 600            # at most this many objects, nearest first
@@ -44,7 +45,8 @@ KEYS_HELP = [
     "F frame model   L frame light   Tab next light   S solo light   A all groups for this object",
     "R radius rings   M markers   N node points   G grid   H fill light   P shadows   T textures",
     "C surroundings: the objects placed around it in the game   , / . previous / next placement   White dots: click to switch to that lit object",
-    "U clean view: only the rendered scene (U again brings everything back)",
+    "U clean view   Y sun and sky (morning, noon, evening, night)   K play flicker   O the saved file   F12 picture",
+    "Ctrl + left drag a light: move it (written into the file)   Ctrl+Z / Ctrl+Y: undo / redo",
     "1 lit   2 unlit   3 normals   4 grey clay   5 reach map   W wireframe   B two-sided   +/- exposure   [ / ] ambient",
     "Up / Down: previous / next entry of the file   PgUp / PgDn: next model / form of this entry   F5 reload   F1 hide help",
 ]
@@ -127,7 +129,8 @@ class Viewer:
         self.opts = {"mode": 0, "textures": True, "shadows": True, "markers": True, "rings": 1,
                      "nodes": False, "grid": True, "headlight": False, "solo": False,
                      "exposure": 1.0, "ambient_level": 1, "wireframe": False, "two_sided": False,
-                     "help": True, "world": True, "world_which": 0}
+                     "help": True, "world": True, "world_which": 0, "clean": False, "sun": 0,
+                     "animate": False, "saved": False}
         self.ambients = [(0.0, 0.0, 0.0), (0.035, 0.035, 0.045), (0.09, 0.09, 0.1), (0.22, 0.22, 0.24)]
         # camera
         self.target = np.zeros(3)
@@ -402,6 +405,7 @@ class Viewer:
         elif not keep_camera:
             self.frame_model(face_light=True)
         self.room_lit = self.rend.lit_objects() if ctx else []
+        self._apply_sun()
         self.node_points = []
         if v.nif is not None and v.nif.root is not None:
             for o in v.nif.root.walk():
@@ -555,6 +559,9 @@ class Viewer:
                 self.menu["hover"] = hit
                 self._mark()
             return
+        if self.drag == "move":
+            self._drag_light(x, y)
+            return
         if self.drag == "zoom":
             self.dist = float(np.clip(self.dist * (1.01 ** dy), 1.0, 500000.0))
             self._mark(False)
@@ -607,6 +614,13 @@ class Viewer:
             self.press_pos = self.mouse
             self.press_button = button
             alt, ctrl, shift = mods & g.MOD_ALT, mods & g.MOD_CONTROL, mods & g.MOD_SHIFT
+            hit = self._light_at(*self.mouse) if (button == left and ctrl and not alt) else None
+            if hit is not None and self.view is not None and self.view.lights[hit].edit_kind:
+                self.select(hit, tell_editor=True)
+                L = self.view.lights[hit]
+                self.drag = "move"
+                self._move = {"i": hit, "start": np.array(L.position, float), "now": np.array(L.position, float)}
+                return
             if button == right and (alt or ctrl):
                 self.drag = "zoom"                       # Maya: Alt + right drag dollies
             elif button == left and not shift:
@@ -614,6 +628,11 @@ class Viewer:
             else:
                 self.drag = "pan"
         elif action == g.RELEASE:
+            if self.drag == "move":
+                self.drag = None
+                self.press_button = None
+                self._finish_move()
+                return
             if button != self.press_button:
                 return
             moved = (self.press_pos is None or abs(self.mouse[0] - self.press_pos[0]) +
@@ -666,6 +685,156 @@ class Viewer:
         return i if d[i] <= 16 else None
 
     DOUBLE_CLICK_S = 0.4
+
+    def _ray(self, x, y):
+        """The eye and the unit direction through window point (x, y)."""
+        w, h = self.glfw.get_window_size(self.win)
+        view, proj, eye = self.matrices((w, h))
+        inv = np.linalg.inv(proj @ view)
+        nx, ny = 2.0 * x / max(w, 1) - 1.0, 1.0 - 2.0 * y / max(h, 1)
+        far = inv @ np.array([nx, ny, 1.0, 1.0])
+        far = far[:3] / far[3]
+        d = far - eye
+        return eye, d / max(np.linalg.norm(d), 1e-9)
+
+    def _drag_light(self, x, y):
+        """The dragged light follows the cursor in the plane facing the camera through where it was."""
+        mv = getattr(self, "_move", None)
+        if mv is None or self.view is None or mv["i"] >= len(self.view.lights):
+            return
+        eye, d = self._ray(x, y)
+        n = self.target - self.eye()
+        n /= max(np.linalg.norm(n), 1e-9)
+        denom = float(np.dot(d, n))
+        if abs(denom) < 1e-6:
+            return
+        s = float(np.dot(mv["start"] - eye, n)) / denom
+        if s <= 0:
+            return
+        mv["now"] = eye + d * s
+        self.view.lights[mv["i"]].position = mv["now"].copy()
+        self.update_lights()
+        moved = mv["now"] - mv["start"]
+        self.status = "moving: %+.1f, %+.1f, %+.1f   (release to write it into the file; Ctrl+Z undoes it)" % tuple(moved)
+        self.status_color = hud.ACCENT
+        self._mark()
+
+    def _finish_move(self):
+        mv, self._move = getattr(self, "_move", None), None
+        if mv is None or self.view is None or mv["i"] >= len(self.view.lights):
+            return
+        L = self.view.lights[mv["i"]]
+        delta = mv["now"] - mv["start"]
+        if float(np.linalg.norm(delta)) < 1e-3:
+            return
+        try:
+            local = np.linalg.solve(np.asarray(L.edit_frame, float), delta)
+        except np.linalg.LinAlgError:
+            local = delta
+        value = [round(float(a + b), 2) for a, b in zip(L.edit_value, local)]
+        path, entry, light = L.group
+        _emit({"event": "moved", "path": path, "entry": entry, "light": light, "kind": L.edit_kind,
+               "slot": L.slot, "value": value})
+        if self.standalone:
+            self.status = "moved (the editor writes it into the file)"
+        else:
+            self.status = "moved: %s = %s - written by the editor (Ctrl+Z undoes it)" % (
+                "point %d" % L.slot if L.edit_kind == "point" else "offset", ", ".join("%g" % v for v in value))
+        self.status_color = hud.OK
+        self._mark()
+
+    # ---------------------------------------------------------------- the sun, flicker, the saved file
+
+    SUN_STEPS = [None,
+                 ("morning", 95.0, 14.0, (1.0, 0.76, 0.56), 2.2, (0.16, 0.15, 0.15)),
+                 ("noon", 180.0, 62.0, (1.0, 0.96, 0.9), 3.0, (0.28, 0.30, 0.34)),
+                 ("evening", 265.0, 12.0, (1.0, 0.55, 0.34), 2.0, (0.15, 0.11, 0.10)),
+                 ("night (moon)", 200.0, 40.0, (0.42, 0.52, 0.78), 0.30, (0.025, 0.03, 0.055))]
+
+    def _apply_sun(self):
+        step = self.SUN_STEPS[self.opts["sun"] % len(self.SUN_STEPS)]
+        if step is None:
+            self.rend.set_sun(None, None)
+            return
+        _name, az, el, col, power, _amb = step
+        # Skyrim: +X east, +Y north; the sun's azimuth from north, clockwise
+        a, e = math.radians(az), math.radians(el)
+        d_world = np.array([math.sin(a) * math.cos(e), math.cos(a) * math.cos(e), math.sin(e)])
+        ctx = getattr(self.view, "context", None) if self.view is not None else None
+        if ctx and "world" in ctx:
+            rot = np.asarray(ctx["world"], float)[:3, :3]
+            d = np.linalg.solve(rot, d_world)          # into the shown object's own space
+        else:
+            d = d_world
+        d = d / max(np.linalg.norm(d), 1e-9)
+        self.rend.set_sun(d, tuple(c * power for c in col))
+
+    def _animated_lights(self, t):
+        """The LIGH record's flicker / pulse at time t: brightness and a small movement per light (the game's
+        own noise is not public; this follows the record's period and amplitudes)."""
+        out = []
+        for k, L in enumerate(self.view.lights):
+            flags, period, iamp, mamp = L.flicker
+            fl = flags & (esp.LF_FLICKER | esp.LF_FLICKER_SLOW | esp.LF_PULSE | esp.LF_PULSE_SLOW)
+            if not fl:
+                out.append(L)
+                continue
+            per = period if period > 1e-3 else 0.5
+            if flags & (esp.LF_FLICKER_SLOW | esp.LF_PULSE_SLOW):
+                per *= 2.0
+            ph = k * 1.7
+            w = 2.0 * math.pi / per
+            if flags & (esp.LF_PULSE | esp.LF_PULSE_SLOW):
+                n = math.sin(t * w + ph)
+                move = np.zeros(3)
+            else:
+                n = (math.sin(t * w + ph) * 0.5 + math.sin(t * w * 2.31 + ph * 2.0) * 0.3
+                     + math.sin(t * w * 4.73 + ph * 3.0) * 0.2)
+                move = np.array([math.sin(t * w * 1.37 + ph), math.sin(t * w * 1.91 + ph * 1.3),
+                                 math.sin(t * w * 2.17 + ph * 0.7)]) * (mamp if mamp > 0 else 0.0)
+            amp = iamp if iamp > 0 else 0.2
+            A = copy.copy(L)
+            A.fade = L.fade * max(0.0, 1.0 + amp * n)
+            A.position = np.asarray(L.position, float) + move
+            out.append(A)
+        return out
+
+    def _toggle_saved(self):
+        """O: the file as saved on disk in place of the edits (and back)."""
+        if not self.request:
+            return
+        path = self.request[0]
+        if not self.opts["saved"]:
+            try:
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    disk = json.load(f)
+            except (OSError, ValueError) as e:
+                self.status = "Could not read the saved file: %s" % e
+                self.status_color = hud.ERR
+                return
+            self._edited_copy = (path, self.world.dataset.files.get(path))
+            self.world.dataset.set_file(path, disk)
+            self.opts["saved"] = True
+        else:
+            p, data = getattr(self, "_edited_copy", (None, None))
+            if p is not None:
+                self.world.dataset.set_file(p, data)
+            self._edited_copy = None
+            self.opts["saved"] = False
+        self.refresh()
+
+    def save_picture(self):
+        """F12: the view as it is on screen, into Pictures\\Light Placer Editor."""
+        pics = os.path.join(os.path.expanduser("~"), "Pictures", "Light Placer Editor")
+        os.makedirs(pics, exist_ok=True)
+        name = (self.view.target.text if self.view is not None else "view").replace("\\", " ").replace("/", " ")
+        name = "".join(c for c in name if c.isalnum() or c in " -.")[:60].strip() or "view"
+        path = os.path.join(pics, "%s %s.png" % (name, time.strftime("%Y-%m-%d %H%M%S")))
+        size = tuple(self.glfw.get_framebuffer_size(self.win))
+        self.screenshot(path, size if size[0] > 0 and size[1] > 0 else (1280, 800))
+        self.status = "Picture saved: %s" % path
+        self.status_color = hud.OK
+        _emit({"event": "status", "text": "Picture saved: %s" % path})
 
     def _click(self, x, y) -> bool:
         # a click on empty space keeps the selection (its panel stays; Escape clears it), so the
@@ -814,6 +983,11 @@ class Viewer:
         rows.append(None)
         rows.append((tick(o["help"], "Key list on screen   (F1)"), key(g.KEY_F1)))
         rows.append((tick(o.get("clean", False), "Clean view: only the scene   (U)"), key(g.KEY_U)))
+        sun = self.SUN_STEPS[o["sun"] % len(self.SUN_STEPS)]
+        rows.append(("Sun and sky: %s   (Y)" % (sun[0] if sun else "off"), key(g.KEY_Y)))
+        rows.append((tick(o["animate"], "Flicker and pulse playing   (K)"), key(g.KEY_K)))
+        rows.append((tick(o["saved"], "The saved file, not the edits   (O)"), key(g.KEY_O)))
+        rows.append(("Save a picture   (F12)", key(g.KEY_F12)))
         rows.append(("Reload   (F5)", key(g.KEY_F5)))
         return rows
 
@@ -959,6 +1133,22 @@ class Viewer:
             o["help"] = not o["help"]
         elif key == g.KEY_U:
             o["clean"] = not o.get("clean", False)
+        elif key == g.KEY_Z and mods & g.MOD_CONTROL:
+            _emit({"event": "redo" if mods & g.MOD_SHIFT else "undo"})
+        elif key == g.KEY_Y and mods & g.MOD_CONTROL:
+            _emit({"event": "redo"})
+        elif key == g.KEY_Y:
+            o["sun"] = (o["sun"] + 1) % len(self.SUN_STEPS)
+            self._apply_sun()
+        elif key == g.KEY_K:
+            o["animate"] = not o["animate"]
+            self._anim_t0 = time.perf_counter()
+            if not o["animate"]:
+                relight = True
+        elif key == g.KEY_O:
+            self._toggle_saved()
+        elif key == g.KEY_F12:
+            self.save_picture()
         elif key == g.KEY_C:
             o["world"] = not o["world"]
             self.refresh()
@@ -1060,6 +1250,16 @@ class Viewer:
             mode, self.opts["exposure"], self.opts["ambient_level"], ["off", "selected", "all"][self.opts["rings"]],
             "shadows on" if self.opts["shadows"] else "shadows off",
             ("   grid %g units" % getattr(self, "grid_step", 0)) if self.opts["grid"] else ""), hud.TEXT)
+        sun = self.SUN_STEPS[self.opts["sun"] % len(self.SUN_STEPS)]
+        tags = []
+        if sun:
+            tags.append("sun: " + sun[0])
+        if self.opts["animate"]:
+            tags.append("flicker playing")
+        if self.opts["saved"]:
+            tags.append("SHOWING THE SAVED FILE, NOT YOUR EDITS (O)")
+        if tags:
+            bottom.add("   ".join(tags), hud.WARN if self.opts["saved"] else hud.ACCENT)
         if self.hover_node:
             bottom.add("node: %s" % self.hover_node, hud.ACCENT, bold=True)
         if self.tex_pending:
@@ -1160,6 +1360,9 @@ class Viewer:
         view, proj, eye = self.matrices(size)
         o = dict(self.opts)
         o["ambient"] = self.ambients[self.opts["ambient_level"]]
+        sun = self.SUN_STEPS[self.opts["sun"] % len(self.SUN_STEPS)]
+        if sun:
+            o["ambient"] = tuple(max(a, b) for a, b in zip(o["ambient"], sun[5]))
         o["reach_light"] = self.selected if self.selected is not None else -1
         if fbo is not None:
             self.rend.render(fbo, size, view, proj, eye, o)
@@ -1188,6 +1391,10 @@ class Viewer:
             if files and not self.request:       # a warm start: read the load order before it is shown
                 self.ensure_source(next(iter(files)))
         elif cmd == "file":
+            ec = getattr(self, "_edited_copy", None)
+            if self.opts.get("saved") and ec and ec[0] == msg.get("path"):
+                self._edited_copy = (ec[0], msg.get("data"))
+                return
             self.world.dataset.set_file(msg.get("path"), msg.get("data"))
             if self.request and (msg.get("path") == self.request[0] or self.show_all):
                 self.refresh()
@@ -1282,6 +1489,13 @@ class Viewer:
                         break
                     self.handle_ipc(msg)
             self._drain()
+            if self.opts["animate"] and self.view is not None and self.view.lights:
+                t = time.perf_counter() - getattr(self, "_anim_t0", 0.0)
+                lights = self._animated_lights(t)
+                mask = [1.0 if not (self.opts["solo"] and self.selected is not None) or i == self.selected else 0.0
+                        for i in range(len(lights))]
+                self.rend.set_lights(lights, mask, shadows_on=self.opts["shadows"], keep_shadows=True)
+                self.dirty = True
             if self.dirty:
                 self.dirty = False
                 self.draw()

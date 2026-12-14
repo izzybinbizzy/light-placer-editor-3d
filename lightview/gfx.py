@@ -82,6 +82,8 @@ uniform int u_mode;               // 0 lit, 1 unlit textured, 2 normals, 3 grey 
 uniform int u_reach_light;
 uniform int u_textures;           // textures on/off
 uniform int u_headlight;
+uniform int u_sun_on; uniform vec3 u_sun_dir; uniform vec3 u_sun_col;
+uniform sampler2D u_sun_shadow; uniform mat4 u_sun_vp; uniform float u_sun_texel; uniform int u_sun_has_shadow;
 in vec3 v_wpos; in vec3 v_nrm; in vec3 v_tan; in vec3 v_bit; in vec2 v_uv; in vec4 v_col;
 out vec4 f_color;
 
@@ -121,6 +123,18 @@ float shadow_at(int slot, vec3 lpos, float radius, vec3 gn) {
         float d = texture(u_shadow, auv).r;
         lit += (depth - bias <= d) ? 1.0 : 0.0;
     }
+    return lit / 9.0;
+}
+float sun_shadow(vec3 gn) {
+    if (u_sun_has_shadow == 0) return 1.0;
+    vec4 c = u_sun_vp * vec4(v_wpos + gn * 1.5, 1.0);
+    vec3 p = c.xyz / c.w * 0.5 + 0.5;
+    if (p.x <= 0.0 || p.x >= 1.0 || p.y <= 0.0 || p.y >= 1.0 || p.z >= 1.0) return 1.0;
+    float bias = 0.0015;
+    float lit = 0.0;
+    for (int dx = -1; dx <= 1; dx++)
+    for (int dy = -1; dy <= 1; dy++)
+        lit += (p.z - bias <= texture(u_sun_shadow, p.xy + vec2(dx, dy) * u_sun_texel).r) ? 1.0 : 0.0;
     return lit / 9.0;
 }
 void main() {
@@ -230,6 +244,17 @@ void main() {
             vec3 h = normalize(l + V);
             float s = pow(max(dot(n, h), 0.0), max(u_gloss, 1.0));
             acc += lc * u_spec_color * s * spec_mask * ndl;
+        }
+    }
+    if (u_sun_on == 1) {
+        float sndl = dot(n, u_sun_dir);
+        if (sndl > 0.0) {
+            vec3 sc = u_sun_col * sun_shadow(gn);
+            acc += albedo * sc * sndl;
+            if (u_specular == 1) {
+                vec3 h = normalize(u_sun_dir + V);
+                acc += sc * u_spec_color * pow(max(dot(n, h), 0.0), max(u_gloss, 1.0)) * spec_mask * sndl;
+            }
         }
     }
     vec3 emit = vec3(0.0);
@@ -548,6 +573,7 @@ class Renderer:
             m.ibo.release()
         self.meshes = []
         self.shadow_dirty = True
+        self.sun_dirty = True
         self._shadow_key = None
 
     def build_scene(self, nif_file, texture_request, texture_plan=None):
@@ -581,6 +607,7 @@ class Renderer:
                 m.center = (m.lo + m.hi) * 0.5
                 self.meshes.append(m)
         self.shadow_dirty = True
+        self.sun_dirty = True
 
     def add_ground(self, pos, nrm, uv, idx, matrix, tex_key, rgba):
         """One cell of the game's terrain around the object, painted with its own land textures
@@ -725,7 +752,8 @@ class Renderer:
 
     # -- lights ------------------------------------------------------------------
 
-    def set_lights(self, lights, enabled_mask, shadows_on=True):
+    def set_lights(self, lights, enabled_mask, shadows_on=True, keep_shadows=False):
+        """keep_shadows: an animation frame (flicker) - the shadow maps stay as drawn at rest."""
         lights = lights[:MAX_LIGHTS]
         shadow_lights = [i for i, L in enumerate(lights)
                          if L.shadow and enabled_mask[i] > 0 and not L.hidden_reason][:MAX_SHADOW]
@@ -746,6 +774,8 @@ class Renderer:
         self.lights = lights
         # shadow maps depend on the shadow lights and the scene only: a new selection or a
         # light switched on / off elsewhere does not redraw them
+        if keep_shadows:
+            return
         key = (tuple(self.shadow_slots),
                tuple((tuple(float(x) for x in lights[i].position), float(lights[i].radius))
                      for i in self.shadow_slots))
@@ -793,6 +823,64 @@ class Renderer:
                 for m in near:
                     self._set(p, "u_model", gl_mat(m.model))
                     m.shadow_vao.render(moderngl.TRIANGLES, vertices=m.count)
+
+    # -- the sun ------------------------------------------------------------------
+
+    SUN_MAP = 2048
+
+    def set_sun(self, direction, color):
+        """direction: toward the sun (unit, model space); None turns it off."""
+        self.sun = None if direction is None else (np.asarray(direction, float), tuple(color))
+        self.sun_dirty = True
+
+    def render_sun_shadow(self):
+        """One orthographic depth map along the sun over every drawn shape (the room included)."""
+        self.sun_dirty = False
+        self.sun_vp = None
+        if getattr(self, "sun", None) is None:
+            return
+        casters = [m for m in self.meshes
+                   if not m.blend and not (m.shape.shader is not None and m.shape.shader.kind == "effect")]
+        if not casters:
+            return
+        lo = np.min([m.lo for m in casters], axis=0)
+        hi = np.max([m.hi for m in casters], axis=0)
+        center = (lo + hi) * 0.5
+        r = float(np.linalg.norm(hi - lo)) * 0.5 + 1.0
+        d = self.sun[0]
+        up = (0, 0, 1) if abs(d[2]) < 0.95 else (0, 1, 0)
+        view = look_at(center + d * r * 2.0, center, up)
+        proj = np.array([[1 / r, 0, 0, 0], [0, 1 / r, 0, 0], [0, 0, -1 / (2 * r), -1.0], [0, 0, 0, 1]], float)
+        # z maps the slab [r, 3r] in front of the eye to [-1, 1]
+        proj[2] = [0, 0, -1.0 / r, -2.0]
+        vp = proj @ view
+        if getattr(self, "_sun_tex", None) is None:
+            self._sun_tex = self.ctx.depth_texture((self.SUN_MAP, self.SUN_MAP))
+            self._sun_tex.compare_func = ""
+            self._sun_tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
+            self._sun_tex.repeat_x = self._sun_tex.repeat_y = False
+            self._sun_fbo = self.ctx.framebuffer(depth_attachment=self._sun_tex)
+        fbo = self._sun_fbo
+        fbo.use()
+        fbo.viewport = (0, 0, self.SUN_MAP, self.SUN_MAP)
+        fbo.clear(depth=1.0)
+        ctx = self.ctx
+        ctx.enable(moderngl.DEPTH_TEST)
+        ctx.disable(moderngl.CULL_FACE)
+        ctx.disable(moderngl.BLEND)
+        wire = ctx.wireframe
+        ctx.wireframe = False
+        p = self.pick_prog
+        self._set(p, "u_vp", gl_mat(vp))
+        for m in casters:
+            vao = self._pick_vaos.get(id(m.vbo))
+            if vao is None:
+                vao = ctx.vertex_array(p, [(m.vbo, "3f 60x", "in_pos")], index_buffer=m.ibo, index_element_size=4)
+                self._pick_vaos[id(m.vbo)] = vao
+            self._set(p, "u_model", gl_mat(m.model))
+            vao.render(moderngl.TRIANGLES, vertices=m.count)
+        ctx.wireframe = wire
+        self.sun_vp = vp
 
     def pick_depth(self, vp, size, px, py):
         """The world point drawn at framebuffer pixel (px, py) (top-left origin), or None over
@@ -910,6 +998,8 @@ class Renderer:
         ctx = self.ctx
         if self.shadow_dirty:
             self.render_shadows()
+        if getattr(self, "sun_dirty", False):
+            self.render_sun_shadow()
         fbo.use()
         fbo.viewport = (0, 0, size[0], size[1])
         bg = opts.get("background", (0.075, 0.078, 0.09))
@@ -926,6 +1016,20 @@ class Renderer:
         self._set(p, "u_reach_light", int(opts.get("reach_light", -1)))
         self._set(p, "u_textures", 1 if opts.get("textures", True) else 0)
         self._set(p, "u_headlight", 1 if opts.get("headlight") else 0)
+        sun = getattr(self, "sun", None)
+        self._set(p, "u_sun_on", 1 if sun is not None else 0)
+        if sun is not None:
+            self._set(p, "u_sun_dir", tuple(float(x) for x in sun[0]))
+            self._set(p, "u_sun_col", tuple(float(x) for x in sun[1]))
+            has = getattr(self, "sun_vp", None) is not None and opts.get("shadows", True)
+            self._set(p, "u_sun_has_shadow", 1 if has else 0)
+            self._set(p, "u_sun_shadow", 5)
+            if has:
+                self._sun_tex.use(5)
+                self._set(p, "u_sun_vp", gl_mat(self.sun_vp))
+                self._set(p, "u_sun_texel", 1.0 / self.SUN_MAP)
+            else:
+                self.black.use(5)
         use_sh = 1 if (self.shadow_slots and self.shadow_tex is not None) else 0
         self._set(p, "u_use_shadows", use_sh)
         self.ubo.bind_to_uniform_block(0)

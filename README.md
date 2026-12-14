@@ -31,9 +31,18 @@ Laminin's Light Placer Editor (`LightEditor original.py`, as he sent it 2026-12-
 - **View in 3D** (and F3) in the search results: shows the selected row's entry;
 - every edit is passed to the viewer as it is made (before Save), and a light clicked in
   3D selects its row in the results;
+- **Undo / Redo** (buttons beside Save All Files, Ctrl+Z / Ctrl+Y, also from the viewer): every apply, bulk
+  rule, ID edit, added / removed light or entry and dragged light is one step (the last 200 kept);
+- the edit panel's second row: points, offset, rotation, color (with a color picker), flags, whiteList and
+  blackList of the selected light(s);
+- the row menu adds Duplicate / Delete this light and Duplicate / Delete this entry;
 - `--lightview` starts the same program as the viewer (one exe carries both).
 
 ## The viewer (lightview\)
+
+New keys: Ctrl + left drag a light moves it (the editor writes its point or offset, undoable); F12 saves a
+picture into Pictures\Light Placer Editor; O shows the saved file in place of the edits; K plays the LIGH
+record's flicker / pulse; Y steps a sun and sky (morning, noon, evening, night) with its own shadow map.
 
 The viewer opens with the surroundings on (**C** switches them off and on): the object where
 the game places it, with every object placed within 2048 units of it in its cell (an interior)

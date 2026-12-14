@@ -92,6 +92,12 @@ class PlacedLight:
     lp_radius: float = 0.0           # radius after Light Placer (ISL replaces it)
     color_from: str = ""             # "JSON" | "LIGH"
     notes: list = field(default_factory=list)
+    # a drag in the viewer: which JSON value moves the light ("point" = points[slot], "offset" =
+    # data.offset), its value now, and the 3x3 that turns a change of it into a move in model space
+    edit_kind: str = ""
+    edit_value: tuple = (0.0, 0.0, 0.0)
+    edit_frame: np.ndarray = field(default_factory=lambda: np.eye(3))
+    flicker: tuple = (0, 0.0, 0.0, 0.0)  # LIGH flags, period, intensity amplitude, movement amplitude
 
     def intensity_at(self, d: float) -> float:
         if self.isl:
@@ -385,7 +391,9 @@ def place_group(scene: NifFile, group_id: tuple, lights_entry: dict, records, se
                 sizebias=sizebias, fadezone=fadezone, shadow=shadow, portal_strict=portal,
                 shadow_bias=bias, light_edid=edid, light_desc=desc, lp_flags=pl.flags,
                 ligh_flags=ligh_names, fov_deg=fov, json_fade=fade, lp_radius=radius,
-                color_from=color_from)
+                color_from=color_from,
+                flicker=(int(ligh_flags), float(L.get("flicker_period", 0) or 0),
+                         float(L.get("flicker_intensity", 0) or 0), float(L.get("flicker_movement", 0) or 0)))
     out: list[PlacedLight] = []
     rot = pl.node_rotation()
 
@@ -407,8 +415,10 @@ def place_group(scene: NifFile, group_id: tuple, lights_entry: dict, records, se
                 if follow_switch and attach is not root:
                     where += " (follows the harvest switch)"
             hidden = "under an inactive switch child" if is_under_inactive_switch(attach, root) else ""
+            frame_t = (_world(attach) * to_parent) if attach is not root else to_parent
             out.append(PlacedLight(group_id, i, where, node_t.trans.copy(), node_t.rot.copy(),
-                                   hidden_reason=hidden, **base))
+                                   hidden_reason=hidden, edit_kind="point", edit_value=tuple(pt),
+                                   edit_frame=frame_t.rot * frame_t.scale, **base))
     elif isinstance(nodes, list):
         names = {str(n).lower(): str(n) for n in nodes}
         found = []
@@ -421,8 +431,11 @@ def place_group(scene: NifFile, group_id: tuple, lights_entry: dict, records, se
         for i, obj in enumerate(found):
             t, how = _node_light_transform(root, obj, pl)
             hidden = "under an inactive switch child" if is_under_inactive_switch(obj, root) else ""
+            fa = _offset_attach(root, obj)
+            frame_t = _world(fa) if fa is not root else Transform()
             out.append(PlacedLight(group_id, i, "node %r: %s" % (obj.name, how), t.trans.copy(), t.rot.copy(),
-                                   hidden_reason=hidden, **base))
+                                   hidden_reason=hidden, edit_kind="offset", edit_value=tuple(pl.offset),
+                                   edit_frame=frame_t.rot * frame_t.scale, **base))
     else:
         rep.status = "nothing placed"
         rep.reason = "entry has neither points nor nodes"
@@ -432,6 +445,18 @@ def place_group(scene: NifFile, group_id: tuple, lights_entry: dict, records, se
         rep.status = "nothing placed"
         rep.reason = rep.reason or ("none of its nodes are in this model" if isinstance(nodes, list) else "no points")
     return out, rep
+
+
+def _offset_attach(root: NifObject, obj: NifObject) -> NifObject:
+    """The node a node entry's offset is measured in once it has one (GetOrCreateNode's attach)."""
+    if not obj.is_bsgeometry:
+        return obj
+    p = obj.parent
+    while p is not None:
+        if p.type in SWITCH_TYPES:
+            return obj.parent
+        p = p.parent
+    return root
 
 
 def _node_light_transform(root: NifObject, obj: NifObject, pl: Placement):

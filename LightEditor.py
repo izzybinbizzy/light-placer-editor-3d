@@ -4,6 +4,7 @@ A GUI tool for editing Light Placer JSON configuration files
 """
 
 import codecs
+import copy
 import json
 import math
 import os
@@ -23,7 +24,7 @@ if __name__ == "__main__" and "--lightview" in sys.argv:
     sys.exit(_lightview_main([a for a in sys.argv[1:] if a != "--lightview"]))
 
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import colorchooser, filedialog, messagebox, ttk
 import customtkinter as ctk
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -581,6 +582,120 @@ def apply_rules_to_entry(lights_entry: dict, numeric_rules: dict,
     return changed
 
 
+def _undo_text(data) -> str:
+    """A file's loaded data as compact JSON: what an undo step stores and compares."""
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def _unless_typing(event, fn):
+    """Ctrl+Z / Ctrl+Y undo the editor's changes, except while typing in a text box."""
+    w = event.widget
+    if isinstance(w, (tk.Entry, tk.Text)) or w.winfo_class() in ("Entry", "TEntry", "Text"):
+        return None
+    fn()
+    return "break"
+
+
+def _num_out(x: float):
+    """A number as Light Placer files write it: whole numbers as ints, the rest to 4 places."""
+    x = round(float(x), 4)
+    return int(x) if x == int(x) and abs(x) < 1e15 else x
+
+
+def _fmt_num(x) -> str:
+    try:
+        return str(_num_out(x))
+    except (TypeError, ValueError):
+        return str(x)
+
+
+def format_vec(v) -> str:
+    return ", ".join(_fmt_num(x) for x in v) if isinstance(v, (list, tuple)) else ""
+
+
+def parse_vec(text: str) -> list:
+    """'1, 2, 3' or '1 2 3' -> three finite numbers."""
+    parts = [s for s in re.split(r"[,\s]+", text.strip().strip("[]")) if s]
+    if len(parts) != 3:
+        raise ValueError("needs three numbers: x, y, z")
+    return [_num_out(parse_finite_float(s)) for s in parts]
+
+
+def format_points(pts) -> str:
+    if not isinstance(pts, list):
+        return ""
+    return "; ".join(format_vec(p) for p in pts if isinstance(p, (list, tuple)))
+
+
+def parse_points(text: str) -> list:
+    """'x, y, z; x, y, z' -> a list of points."""
+    out = [parse_vec(chunk) for chunk in text.split(";") if chunk.strip()]
+    if not out:
+        raise ValueError("needs at least one point: x, y, z")
+    return out
+
+
+def parse_name_list(text: str) -> list:
+    return [s.strip() for s in text.split(",") if s.strip()]
+
+
+def format_name_list(v) -> str:
+    return ", ".join(str(x) for x in v) if isinstance(v, list) else ""
+
+
+def format_flags(v) -> str:
+    if isinstance(v, list):
+        return "|".join(str(x) for x in v)
+    return str(v) if v else ""
+
+
+# the second row of the edit panel: (key, label, where it lives, how it is read, how it is shown)
+EXTRA_FIELDS = (
+    ("points", "Points  (x, y, z; ...)", "entry", parse_points, format_points),
+    ("offset", "Offset  (x, y, z)", "data", parse_vec, format_vec),
+    ("rotation", "Rotation  (x, y, z degrees)", "data", parse_vec, format_vec),
+    ("color", "Color  (r, g, b)", "data", parse_vec, format_vec),
+    ("flags", "Flags  (A|B)", "data", lambda s: s.strip(), format_flags),
+    ("whiteList", "whiteList  (a, b)", "entry", parse_name_list, format_name_list),
+    ("blackList", "blackList  (a, b)", "entry", parse_name_list, format_name_list),
+)
+
+
+def apply_extras(lights_entry: dict, values: dict) -> dict:
+    """Write the edit panel's second-row values into one `lights` entry; returns what changed.
+    Points are written only where the entry places by points (an entry placed by nodes keeps its
+    nodes); an empty whiteList / blackList removes the key; all-zero offset / rotation is not added
+    where the entry had none."""
+    changed = {}
+    data = lights_entry.get("data")
+    if not isinstance(data, dict):
+        data = None
+    for key, _label, where, _parse, _fmt in EXTRA_FIELDS:
+        if key not in values:
+            continue
+        val = values[key]
+        if where == "entry":
+            if key == "points" and isinstance(lights_entry.get("nodes"), list) and "points" not in lights_entry:
+                continue
+            if isinstance(val, list) and not val and key in ("whiteList", "blackList"):
+                if key in lights_entry:
+                    del lights_entry[key]
+                    changed[key] = []
+                continue
+            if lights_entry.get(key) != val:
+                lights_entry[key] = val
+                changed[key] = val
+        else:
+            if data is None:
+                data = lights_entry["data"] = {}
+            if key in ("offset", "rotation") and key not in data and not any(val):
+                continue
+            if data.get(key) != val:
+                data[key] = val
+                changed[key] = val
+    return changed
+
+
 # -- Reusable widgets -----------------------------------------------------------
 
 class NumericField(ctk.CTkFrame):
@@ -957,7 +1072,8 @@ class ResultsWindow(ctk.CTkToplevel):
     CHUNK = 500     # rows inserted per UI tick
 
     def __init__(self, master, on_mark_unsaved, on_log, get_target_path, on_view_3d=None,
-                 get_files=None, browse=None):
+                 get_files=None, browse=None, get_data=None, on_structure=None, rerun_search=None,
+                 on_undo=None, on_redo=None):
         super().__init__(master)
         self.title("Lights — Light Placer Editor")
         self.geometry("1180x780")
@@ -970,6 +1086,11 @@ class ResultsWindow(ctk.CTkToplevel):
         self._on_view_3d      = on_view_3d
         self._get_files       = get_files     # every loaded file, for the browse list
         self._browse          = browse        # files -> every light in them
+        self._get_data        = get_data      # a file -> its loaded entries (the list itself)
+        self._on_structure    = on_structure  # lights / entries added or removed in a file
+        self._rerun_search    = rerun_search  # the last typed search, run again
+        self._on_undo         = on_undo
+        self._on_redo         = on_redo
         self._file_paths: dict[str, list] = {}
 
         self._all_matches: list[tuple[pathlib.Path, dict]] = []
@@ -981,6 +1102,10 @@ class ResultsWindow(ctk.CTkToplevel):
 
         self.protocol("WM_DELETE_WINDOW", self.withdraw)
         self.bind("<Escape>", lambda _e: self.withdraw())
+        for seq, fn in (("<Control-z>", lambda: self._on_undo and self._on_undo()),
+                        ("<Control-y>", lambda: self._on_redo and self._on_redo()),
+                        ("<Control-Shift-Z>", lambda: self._on_redo and self._on_redo())):
+            self.bind(seq, lambda e, fn=fn: _unless_typing(e, fn))
 
         self._build_ui()
         self._refresh_panel()
@@ -1197,11 +1322,77 @@ class ResultsWindow(ctk.CTkToplevel):
         m.add_command(label="Edit values", command=lambda: self._f_light.entry.focus_set())
         m.add_command(label="Select all   (Ctrl+A)", command=self._select_all)
         m.add_separator()
+        m.add_command(label="Duplicate this light", command=lambda: self._structure(iid, "dup_light"))
+        m.add_command(label="Delete this light", command=lambda: self._structure(iid, "del_light"))
+        m.add_command(label="Duplicate this entry (its models / forms and all its lights)",
+                      command=lambda: self._structure(iid, "dup_entry"))
+        m.add_command(label="Delete this entry", command=lambda: self._structure(iid, "del_entry"))
+        m.add_separator()
+        m.add_command(label="Undo   (Ctrl+Z)", command=lambda: self._on_undo and self._on_undo())
+        m.add_command(label="Redo   (Ctrl+Y)", command=lambda: self._on_redo and self._on_redo())
+        m.add_separator()
         m.add_command(label="Open the file", command=lambda: _open_path(f))
         m.add_command(label="Show in folder", command=lambda: _show_in_folder(f))
         m.add_command(label="Copy path", command=lambda: self._copy(str(f)))
         m.tk_popup(event.x_root, event.y_root)
         m.grab_release()
+
+    def _structure(self, iid: str, op: str):
+        """Add or remove a light or an entry of the row's file (undoable; nothing is written until Save)."""
+        jfile, match = self._all_matches[int(iid)]
+        data = self._get_data(jfile) if self._get_data else None
+        ei, li = match["entry_index"], match["lights_index"]
+        if not isinstance(data, list) or not (0 <= ei < len(data)) or not isinstance(data[ei], dict):
+            return
+        entry = data[ei]
+        lights = entry.get("lights")
+        name = match["matched_value"] or "(none)"
+        if op in ("del_light", "del_entry"):
+            what = (f"light {li} of {name}" if op == "del_light" else
+                    f"the whole entry {name} ({len(lights) if isinstance(lights, list) else 0} light(s))")
+            if not messagebox.askyesno("Delete", f"Delete {what} from {jfile.name}?\n\n"
+                                                 "Ctrl+Z brings it back; nothing is written until you save.",
+                                       parent=self):
+                return
+        if op == "dup_light" and isinstance(lights, list) and 0 <= li < len(lights):
+            lights.insert(li + 1, copy.deepcopy(lights[li]))
+            msg = f"Duplicated light {li} of {name} (the copy is light {li + 1})"
+        elif op == "del_light" and isinstance(lights, list) and 0 <= li < len(lights):
+            del lights[li]
+            msg = f"Deleted light {li} of {name}"
+        elif op == "dup_entry":
+            data.insert(ei + 1, copy.deepcopy(entry))
+            msg = f"Duplicated entry {name} (the copy is entry {ei + 1})"
+        elif op == "del_entry":
+            del data[ei]
+            msg = f"Deleted entry {name}"
+        else:
+            return
+        self._on_mark_unsaved(jfile)
+        if self._on_structure:
+            self._on_structure(jfile)
+        self._on_log("OK", msg + f' in "{jfile.name}". Ctrl+Z undoes it.')
+
+    def refresh_view(self):
+        """The rows again from the loaded data (after an undo or a change to the file's structure)."""
+        sel = self._files.selection()
+        if sel and sel[0] in self._file_paths:
+            self._on_file_select()
+        elif self._rerun_search:
+            self._rerun_search()
+
+    def _pick_color(self):
+        cur = self._x_fields["color"].get().strip()
+        init = None
+        try:
+            v = parse_vec(cur)
+            scale = 255.0 if all(-1 <= x <= 1 for x in v) else 1.0
+            init = "#%02x%02x%02x" % tuple(int(max(0, min(255, round(abs(x) * scale)))) for x in v)
+        except ValueError:
+            pass
+        rgb, _hex = colorchooser.askcolor(color=init, parent=self, title="Light color")
+        if rgb:
+            self._x_fields["color"].set(", ".join(str(int(round(c))) for c in rgb))
 
     def _copy(self, text: str):
         self.clipboard_clear()
@@ -1268,6 +1459,18 @@ class ResultsWindow(ctk.CTkToplevel):
         self._view3d_btn = themed_button(row, "View in 3D", self._view_3d,
                                          height=30, width=100)
         self._view3d_btn.grid(row=0, column=7, sticky="s", padx=(8, 0))
+
+        row2 = ctk.CTkFrame(panel, fg_color="transparent")
+        row2.pack(fill="x", padx=12, pady=(0, 8))
+        self._x_fields: dict[str, StringField] = {}
+        for c, (key, label, _w, _p, _f) in enumerate(EXTRA_FIELDS):
+            row2.columnconfigure(c, weight=2 if key in ("points", "whiteList", "blackList") else 1)
+            fld = StringField(row2, label)
+            fld.grid(row=0, column=c, sticky="ew", padx=(0, 8))
+            fld.entry.bind("<Return>", lambda _e: self._apply_selected())
+            self._x_fields[key] = fld
+        themed_button(row2, "Pick…", self._pick_color, height=30, width=60).grid(
+            row=0, column=len(EXTRA_FIELDS), sticky="s")
 
     # -- Public API (called from the main app) ------------------------------
 
@@ -1413,6 +1616,8 @@ class ResultsWindow(ctk.CTkToplevel):
         return False
 
     def _clear_fields(self):
+        for sf in self._x_fields.values():
+            sf.set("")
         for _k, sf in self._strings:
             sf.set("")
         for _k, nf in self._numerics:
@@ -1423,6 +1628,8 @@ class ResultsWindow(ctk.CTkToplevel):
         for _k, nf in self._numerics:
             nf.enable()                   # also clears any error / N/A note
         for _k, sf in self._strings:
+            sf.enable()
+        for sf in self._x_fields.values():
             sf.enable()
         self._f_radius.set_label("Cutoff / Radius")
         self._apply_btn.configure(state="normal" if sel else "disabled")
@@ -1473,6 +1680,12 @@ class ResultsWindow(ctk.CTkToplevel):
             self._f_size.set(data.get("size"))
         self._f_fade.set(data.get("fade"))
         self._f_bias.set(data.get("shadowDepthBias"))
+        for key, _label, where, _parse, fmt in EXTRA_FIELDS:
+            src = lights if where == "entry" else data
+            self._x_fields[key].set(fmt(src.get(key)))
+        if isinstance(lights.get("nodes"), list) and "points" not in lights:
+            self._x_fields["points"].set("")
+            self._x_fields["points"].disable("placed by nodes")
         self._info_label.configure(text="   ·   ".join(n for n in notes if n))
 
     # -- Applying edits -----------------------------------------------------
@@ -1514,7 +1727,27 @@ class ResultsWindow(ctk.CTkToplevel):
             if val:
                 string_values[key] = val
 
-        if not numeric_rules and not string_values:
+        extras: dict = {}
+        for key, label, _where, parse, _fmt in EXTRA_FIELDS:
+            fld = self._x_fields[key]
+            raw = fld.get().strip()
+            if fld.is_disabled or (not raw and key not in ("whiteList", "blackList")):
+                continue
+            if not raw and len(sel) > 1:
+                continue                    # several rows: blank means unchanged
+            try:
+                extras[key] = parse(raw) if raw else []
+            except ValueError as e:
+                self._on_log("ERROR", f"{label.split('  ')[0]}: {e}")
+                return
+        if len(sel) == 1:
+            # one row: a list field emptied clears it only when it had something
+            _jf, m0 = self._all_matches[int(sel[0])]
+            for key in ("whiteList", "blackList"):
+                if key in extras and not extras[key] and key not in m0["lights_entry"]:
+                    del extras[key]
+
+        if not numeric_rules and not string_values and not extras:
             self._on_log("INFO", "No changes detected — fields are blank.")
             return
 
@@ -1525,6 +1758,7 @@ class ResultsWindow(ctk.CTkToplevel):
             jfile, match = self._all_matches[int(iid)]
             changed = apply_rules_to_entry(match["lights_entry"],
                                            numeric_rules, string_values)
+            changed.update(apply_extras(match["lights_entry"], extras))
             if changed:
                 changed_rows += 1
                 last_changed = changed
@@ -1595,6 +1829,12 @@ class LightPlacerApp(ctk.CTk):
         self._last_dir:     str = ""
         self._results_win:  ResultsWindow | None = None
         self._busy:         bool = False            # a background task is running
+        # undo / redo: each step is {file: its text before}; the texts are compact JSON
+        self._undo:         list[dict] = []
+        self._redo:         list[dict] = []
+        self._snap:         dict[pathlib.Path, str] = {}   # each file's text as last recorded
+        self._saved_text:   dict[pathlib.Path, str] = {}   # each file's text as on disk
+        self._undo_group:   dict | None = None
         self._save_refresh_pending: bool = False
 
         self._viewer = ViewerLink(self, get_files=lambda: dict(self._loaded_data),
@@ -1606,6 +1846,9 @@ class LightPlacerApp(ctk.CTk):
         self._build_ui()
         self._restore_last_path()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        for seq, fn in (("<Control-z>", self._do_undo), ("<Control-y>", self._do_redo),
+                        ("<Control-Shift-Z>", self._do_redo)):
+            self.bind(seq, lambda e, fn=fn: _unless_typing(e, fn))
 
     # -- Config persistence -------------------------------------------------
 
@@ -1649,6 +1892,14 @@ class LightPlacerApp(ctk.CTk):
             corner_radius=4, height=30, width=140,
             command=self._save_all, state="disabled")
         self._save_all_btn.pack(side="right", padx=16)
+        self._redo_btn = ctk.CTkButton(title_bar, text="Redo", font=FONT_BUTTON, fg_color=BG_SURFACE,
+                                       hover_color=BG_SURFACE, text_color=TEXT_DIM, corner_radius=4,
+                                       height=30, width=60, command=self._do_redo, state="disabled")
+        self._redo_btn.pack(side="right", padx=(0, 6))
+        self._undo_btn = ctk.CTkButton(title_bar, text="Undo", font=FONT_BUTTON, fg_color=BG_SURFACE,
+                                       hover_color=BG_SURFACE, text_color=TEXT_DIM, corner_radius=4,
+                                       height=30, width=60, command=self._do_undo, state="disabled")
+        self._undo_btn.pack(side="right", padx=(0, 6))
         # background-task status ("Loading files… 120/800"), left of the save button
         self._status_label = ctk.CTkLabel(title_bar, text="", font=FONT_SMALL,
                                           text_color=ACCENT)
@@ -1986,6 +2237,12 @@ class LightPlacerApp(ctk.CTk):
                 self._log("ERROR", "3D viewer: " + text)
             elif text.startswith("Load order read"):
                 self._log("INFO", "3D viewer: " + text)
+        elif ev == "moved":
+            self._apply_move(msg)
+        elif ev == "undo":
+            self._do_undo()
+        elif ev == "redo":
+            self._do_redo()
         elif ev == "hidden":
             self._viewer.opened = False
             if not self._busy:
@@ -2196,7 +2453,7 @@ class LightPlacerApp(ctk.CTk):
                 try:
                     data, fmt, enc = load_json(f)
                     if data is not None:
-                        loaded[f] = (data, fmt, enc, build_search_index(data))
+                        loaded[f] = (data, fmt, enc, build_search_index(data), _undo_text(data))
                 except Exception as e:  # noqa: BLE001 - reported per file
                     errors.append((f, e))
                 if i % 25 == 0 or i == total:
@@ -2209,11 +2466,15 @@ class LightPlacerApp(ctk.CTk):
     def _finish_target(self, path: pathlib.Path, result):
         files, loaded, errors = result
         self._json_files = files
-        for f, (data, fmt, enc, idx) in loaded.items():
+        self._undo, self._redo, self._undo_group = [], [], None
+        self._snap, self._saved_text = {}, {}
+        for f, (data, fmt, enc, idx, text) in loaded.items():
             self._loaded_data[f] = data
             self._loaded_fmt[f]  = fmt
             self._loaded_enc[f]  = enc
             self._index[f]       = idx
+            self._snap[f] = self._saved_text[f] = text
+        self._refresh_undo_buttons()
         for f, err in errors:
             self._log("ERROR", f'Could not parse "{f.name}": {err}')
 
@@ -2357,7 +2618,11 @@ class LightPlacerApp(ctk.CTk):
                 get_target_path=lambda: self._target_path,
                 on_view_3d=self._view_in_3d,
                 get_files=lambda: [f for f in self._json_files if f in self._loaded_data],
-                browse=self._browse_matches)
+                browse=self._browse_matches,
+                get_data=lambda f: self._loaded_data.get(f),
+                on_structure=self._on_structure,
+                rerun_search=self._do_search,
+                on_undo=self._do_undo, on_redo=self._do_redo)
         return self._results_win
 
     def _browse_matches(self, files) -> list | None:
@@ -2527,12 +2792,138 @@ class LightPlacerApp(ctk.CTk):
     # -- Save ---------------------------------------------------------------
 
     def _mark_unsaved(self, path: pathlib.Path):
+        self._record_undo(path)
         self._unsaved.add(path)
         # light data may have changed, so this file's cached search index is stale
         self._index.pop(path, None)
         self._index_epoch += 1
         self._refresh_save_button()
         self._viewer.file_changed(path)    # the 3D viewer follows edits before they are saved
+
+    def _record_undo(self, path: pathlib.Path):
+        """Every change of one Tk turn (one apply, one bulk rule, one drag) is one undo step."""
+        data = self._loaded_data.get(path)
+        if data is None:
+            return
+        now = _undo_text(data)
+        before = self._snap.get(path)
+        if before == now:
+            return
+        if self._undo_group is None:
+            self._undo_group = {}
+            self.after_idle(self._close_undo_group)
+        self._undo_group.setdefault(path, before)
+        self._snap[path] = now
+        self._redo.clear()
+
+    def _close_undo_group(self):
+        if self._undo_group:
+            self._undo.append(self._undo_group)
+            del self._undo[:-200]                      # the last 200 steps
+        self._undo_group = None
+        self._refresh_undo_buttons()
+
+    def _do_undo(self):
+        self._close_undo_group()
+        if self._busy:
+            self._log("WARN", "Still working on the previous task — undo in a moment.")
+            return
+        if not self._undo:
+            self._log("INFO", "Nothing to undo.")
+            return
+        step = self._undo.pop()
+        self._redo.append(self._restore_step(step))
+        self._log("OK", f"Undone: {self._step_text(step)}")
+        self._refresh_undo_buttons()
+
+    def _do_redo(self):
+        self._close_undo_group()
+        if self._busy:
+            self._log("WARN", "Still working on the previous task — redo in a moment.")
+            return
+        if not self._redo:
+            self._log("INFO", "Nothing to redo.")
+            return
+        step = self._redo.pop()
+        self._undo.append(self._restore_step(step))
+        self._log("OK", f"Redone: {self._step_text(step)}")
+        self._refresh_undo_buttons()
+
+    @staticmethod
+    def _step_text(step: dict) -> str:
+        names = sorted(p.name for p in step)
+        return ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+
+    def _restore_step(self, step: dict) -> dict:
+        """Put each file of a step back to its text; returns the opposite step."""
+        back = {}
+        for path, text in step.items():
+            data = self._loaded_data.get(path)
+            if data is None:
+                continue
+            back[path] = self._snap.get(path)
+            restored = json.loads(text)
+            data[:] = restored if isinstance(restored, list) else data
+            self._snap[path] = text
+            self._index.pop(path, None)
+            self._index_epoch += 1
+            if text == self._saved_text.get(path):
+                self._unsaved.discard(path)
+            else:
+                self._unsaved.add(path)
+            self._viewer.file_changed(path)
+        self._refresh_save_button()
+        if self._results_win is not None and self._results_win.winfo_exists():
+            self._results_win.refresh_view()
+        return back
+
+    def _refresh_undo_buttons(self):
+        for btn, stack in ((self._undo_btn, self._undo), (self._redo_btn, self._redo)):
+            try:
+                on = bool(stack)
+                btn.configure(state="normal" if on else "disabled",
+                              text_color=TEXT_MAIN if on else TEXT_DIM)
+            except tk.TclError:
+                pass
+
+    def _on_structure(self, path: pathlib.Path):
+        """Lights or entries of a file were added or removed: their numbers moved, so the viewer lets
+        go of that file's entry and the rows are read again."""
+        if self._viewer_last is not None and self._viewer_last[0] == str(path):
+            self._viewer.send({"cmd": "clear"})
+            self._viewer_last = None
+        if self._results_win is not None and self._results_win.winfo_exists():
+            self._results_win.refresh_view()
+
+    def _apply_move(self, msg: dict):
+        """A light dragged in the 3D view: its point (or its offset) written into the file, undoable."""
+        path = next((f for f in self._json_files if str(f) == msg.get("path")), None)
+        data = self._loaded_data.get(path) if path is not None else None
+        try:
+            entry = data[int(msg["entry"])]
+            le = entry["lights"][int(msg["light"])]
+            value = [_num_out(x) for x in msg["value"]]
+        except (TypeError, KeyError, IndexError, ValueError):
+            self._log("WARN", "3D viewer: the light that was moved is no longer in the file.")
+            return
+        if msg.get("kind") == "point":
+            pts = le.get("points")
+            slot = int(msg.get("slot", 0))
+            if not isinstance(pts, list) or not (0 <= slot < len(pts)):
+                return
+            pts[slot] = value
+            what = f"point {slot}"
+        else:
+            d = le.setdefault("data", {})
+            d["offset"] = value
+            what = "offset"
+        self._mark_unsaved(path)
+        self._log("OK", f'Moved light {msg["light"]} of entry {msg["entry"]} in "{path.name}": {what} = '
+                        f'{format_vec(value)}. Ctrl+Z undoes it.')
+        win = self._results_win
+        if win is not None and win.winfo_exists():
+            win.refresh_view()
+            win.select_match(str(path), int(msg["entry"]), int(msg["light"]))
 
     def _refresh_save_button(self):
         # coalesced: a bulk apply can mark hundreds of files in one go
@@ -2568,6 +2959,7 @@ class LightPlacerApp(ctk.CTk):
                           fmt=self._loaded_fmt.get(path),
                           encoding=self._loaded_enc.get(path))
                 self._unsaved.discard(path)     # only files that really saved
+                self._saved_text[path] = self._snap.get(path) or _undo_text(self._loaded_data[path])
                 self._log("OK", f'Saved "{path.name}"')
             except Exception as e:
                 failed.append(path.name)
