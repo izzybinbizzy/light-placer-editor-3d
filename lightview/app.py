@@ -440,7 +440,8 @@ class Viewer:
         self.status_color = hud.ERR if (v.problems and v.nif is None) else (hud.WARN if n_drop or v.problems else hud.OK)
         self.glfw.set_window_title(self.win, "Light Placer 3D Viewer - %s" % tgt.text)
 
-    def update_lights(self):
+    def update_lights(self, keep_shadows=False):
+        """keep_shadows: a light being dragged - its shadow maps are redrawn once it is let go."""
         v = self.view
         lights = v.lights if v else []
         mask = []
@@ -449,7 +450,7 @@ class Viewer:
                 mask.append(1.0 if i == self.selected else 0.0)
             else:
                 mask.append(1.0)
-        self.rend.set_lights(lights, mask, shadows_on=self.opts["shadows"])
+        self.rend.set_lights(lights, mask, shadows_on=self.opts["shadows"], keep_shadows=keep_shadows)
         self._rebuild_overlays()
         self._mark()
 
@@ -730,7 +731,7 @@ class Viewer:
             return
         mv["now"] = eye + d * s
         self.view.lights[mv["i"]].position = mv["now"].copy()
-        self.update_lights()
+        self.update_lights(keep_shadows=True)   # 6 shadow faces per move would make the drag stutter
         moved = mv["now"] - mv["start"]
         self.status = "moving: %+.1f, %+.1f, %+.1f   (release to write it into the file; Ctrl+Z undoes it)" % tuple(moved)
         self.status_color = hud.ACCENT
@@ -741,6 +742,7 @@ class Viewer:
         if mv is None or self.view is None or mv["i"] >= len(self.view.lights):
             return
         L = self.view.lights[mv["i"]]
+        self.update_lights()                    # its shadow from where it was let go
         delta = mv["now"] - mv["start"]
         if float(np.linalg.norm(delta)) < 1e-3:
             return
