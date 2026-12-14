@@ -95,7 +95,9 @@ def main():
         refr(0x000400, 0, (0, 0, 0), (0, 0, 0), flags=refs.FLAG_DELETED)))))
     write(os.path.join(d, "Patch.esp"), tes4(["Base.esm"]) + p_wrld + p_int)
 
-    masters, rows, cells, lands, worlds = refs.read_refs(os.path.join(d, "Base.esm"))
+    tables = refs.read_refs(os.path.join(d, "Base.esm"))
+    check(len(tables) == 7, "a plugin reads into seven tables (masters, references, cells, ground, worlds, room markers, light overrides)")
+    masters, rows, cells, lands, worlds = tables[:5]
     check(len(rows) == 2, "Base.esm: 2 references (got %d)" % len(rows))
     check(len(cells) == 2 and sorted(cells["xy"].tolist()) == [0, 1], "Base.esm: 2 cells, one with a grid spot")
     check(len(lands) == 1 and len(worlds) == 1, "Base.esm: 1 LAND, 1 worldspace")

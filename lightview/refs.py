@@ -130,7 +130,7 @@ def _parse_refr(data: bytes, room=None):
 
 
 def read_refs(path: str):
-    """(masters, REFRs, CELLs, LANDs, WRLDs) of one plugin."""
+    """(masters, REFRs, CELLs, LANDs, WRLDs, room markers, placed-light overrides) of one plugin."""
     out = {"rows": [], "cells": [], "lands": [], "worlds": [], "rooms": [], "lightx": []}
     with open(path, "rb") as f:
         buf = f.read()
