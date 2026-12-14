@@ -211,12 +211,14 @@ def read_land(path: str, at: int) -> dict | None:
             if layer is not None:
                 out["layers"].append(layer)
         elif sig == b"VTXT" and layer is not None:
-            for k in range(len(d) // 8):
-                p, _pad, op = struct.unpack_from("<HHf", d, k * 8)
-                if p < 289 and math.isfinite(op):
-                    layer[3][p // 17, p % 17] = op
+            e = np.frombuffer(d, _VTXT_DT, len(d) // 8)
+            e = e[(e["p"] < 289) & np.isfinite(e["op"])]
+            layer[3][e["p"] // 17, e["p"] % 17] = e["op"]
     out["layers"].sort(key=lambda L: (L[0], L[1]))
     return out
+
+
+_VTXT_DT = np.dtype([("p", "<u2"), ("pad", "<u2"), ("op", "<f4")])
 
 
 def heights(offset: float, deltas: np.ndarray) -> np.ndarray:
@@ -328,6 +330,8 @@ class Placements:
         self.index = {p: i for i, p in enumerate(order)}
         self.records = records
         self._by_model = None
+        self._base_ix = None             # references sorted by base form, built on first find()
+        self._space_ix = None            # by worldspace + grid square / interior cell, on first around()
         # the whole load order merged, in ONE file: one read instead of one per plugin
         paths = [source.plugin_path(name) for name in source.plugins]
         stamp = _order_stamp(order, paths)
@@ -545,7 +549,15 @@ class Placements:
             bases |= self._by_model.get(_norm_model(model), set())
         if not bases:
             return self.refs[:0]
-        hit = self.refs[np.isin(self.refs["base"], np.fromiter(bases, np.int64))]
+        if self._base_ix is None:
+            order = np.argsort(self.refs["base"], kind="stable")
+            self._base_ix = (order, self.refs["base"][order])
+        order, sorted_base = self._base_ix
+        want = np.fromiter(sorted(bases), np.int64)
+        lo = np.searchsorted(sorted_base, want, "left")
+        hi = np.searchsorted(sorted_base, want, "right")
+        rows = np.concatenate([order[a:b] for a, b in zip(lo, hi)]) if len(want) else order[:0]
+        hit = self.refs[np.sort(rows)]
         # placements that start enabled first, then the ones a quest turns on, then removed ones; by load order
         rank = np.where(_is_udr(hit), 2, np.where((hit["flags"] & FLAG_DISABLED) != 0, 1, 0))
         return hit[np.lexsort((hit["key"], rank))]
@@ -563,20 +575,56 @@ class Placements:
         """References near `ref`: its own cell (an interior) or its worldspace, nearest first.
         Objects a quest turns on later are left out - unless `ref` is one of them itself: then it
         is shown among the set it is enabled with (such sets are often parked out of sight)."""
-        r = self.refs
-        r = r[~_is_udr(r)]                    # removed references are never drawn in game
+        near = self.refs[self._rows_near(ref, radius)]
+        near = near[~_is_udr(near)]           # removed references are never drawn in game
         if not int(ref["flags"]) & FLAG_DISABLED:
-            r = r[(r["flags"] & FLAG_DISABLED) == 0]
-        if int(ref["world"]) < 0:
-            near = r[(r["world"] < 0) & (r["cell"] == ref["cell"])]
-        else:
-            near = r[r["world"] == ref["world"]]
+            near = near[(near["flags"] & FLAG_DISABLED) == 0]
         if not len(near):
             return near
         d = np.linalg.norm(near["pos"] - ref["pos"], axis=1)
         keep = (d <= radius) & (near["key"] != ref["key"])
         near, d = near[keep], d[keep]
         return near[np.argsort(d, kind="stable")][:limit]
+
+    _GRID = 4096.0
+
+    def _space_index(self):
+        """(exterior keys sorted, their rows, interior cells sorted, their rows): an exterior reference's key
+        is its worldspace's rank and its 4096-unit grid square; an interior one is keyed by its cell."""
+        if self._space_ix is None:
+            r = self.refs
+            ext = np.nonzero(r["world"] >= 0)[0]
+            inn = np.nonzero(r["world"] < 0)[0]
+            worlds = np.unique(r["world"][ext])
+            wr = np.searchsorted(worlds, r["world"][ext]).astype(np.int64)
+            gx = np.clip(np.floor(r["pos"][ext, 0] / self._GRID), -16383, 16383).astype(np.int64) + 16384
+            gy = np.clip(np.floor(r["pos"][ext, 1] / self._GRID), -16383, 16383).astype(np.int64) + 16384
+            ekey = (wr << 30) | (gx << 15) | gy
+            eo = np.argsort(ekey, kind="stable")
+            io = np.argsort(r["cell"][inn], kind="stable")
+            self._space_ix = (worlds, ekey[eo], ext[eo], r["cell"][inn][io], inn[io])
+        return self._space_ix
+
+    def _rows_near(self, ref, radius: float) -> np.ndarray:
+        """Row numbers of the references in `ref`'s interior cell, or in the grid squares of its worldspace
+        that the radius reaches."""
+        worlds, ekeys, erows, icells, irows = self._space_index()
+        if int(ref["world"]) < 0:
+            c = int(ref["cell"])
+            return irows[np.searchsorted(icells, c, "left"):np.searchsorted(icells, c, "right")]
+        wi = int(np.searchsorted(worlds, int(ref["world"])))
+        if wi >= len(worlds) or int(worlds[wi]) != int(ref["world"]):
+            return erows[:0]
+        x, y = float(ref["pos"][0]), float(ref["pos"][1])
+        parts = []
+        for gx in range(int(np.floor((x - radius) / self._GRID)), int(np.floor((x + radius) / self._GRID)) + 1):
+            gx = min(max(gx, -16383), 16383) + 16384
+            k0 = (wi << 30) | (gx << 15) | (min(max(int(np.floor((y - radius) / self._GRID)), -16383), 16383) + 16384)
+            k1 = (wi << 30) | (gx << 15) | (min(max(int(np.floor((y + radius) / self._GRID)), -16383), 16383) + 16384)
+            a, b = np.searchsorted(ekeys, k0, "left"), np.searchsorted(ekeys, k1, "right")
+            if b > a:
+                parts.append(erows[a:b])
+        return np.concatenate(parts) if parts else erows[:0]
 
     def ground_world(self, world: int) -> int:
         """The worldspace whose LAND draws `world`'s ground: its own, or up its parents while

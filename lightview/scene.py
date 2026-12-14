@@ -76,12 +76,14 @@ class Dataset:
         self.lock = threading.RLock()
         self._models = None
         self._forms_raw = None
+        self._forms_keyed = None          # (records, {form key: groups}) - the texts resolved once
 
     def set_all(self, files: dict):
         with self.lock:
             self.files = {p: d for p, d in files.items() if isinstance(d, list)}
             self._models = None
             self._forms_raw = None
+            self._forms_keyed = None
 
     def set_file(self, path: str, data):
         with self.lock:
@@ -91,6 +93,7 @@ class Dataset:
                 self.files.pop(path, None)
             self._models = None
             self._forms_raw = None
+            self._forms_keyed = None
 
     def _build(self):
         models, forms = {}, {}
@@ -125,11 +128,14 @@ class Dataset:
         with self.lock:
             if self._forms_raw is None:
                 self._build()
-            out = []
-            for text, groups in self._forms_raw.items():
-                if records.key_from_string(text) == key:
-                    out.extend(groups)
-            return out
+            if self._forms_keyed is None or self._forms_keyed[0] is not records:
+                keyed = {}
+                for text, groups in self._forms_raw.items():
+                    k = records.key_from_string(text)
+                    if k is not None:
+                        keyed.setdefault(k, []).extend(groups)
+                self._forms_keyed = (records, keyed)
+            return list(self._forms_keyed[1].get(key, []))
 
     def entry(self, path, ei):
         with self.lock:
@@ -295,10 +301,11 @@ class World:
                 return plan
             stem = rel[:-4] if rel.endswith(".dds") else rel
             e = self.pbr.get(stem) or self.pbr.get(stem.rsplit("\\", 1)[-1])
-            if e is None:
-                for k, v in self.pbr.items():
-                    if stem.endswith("\\" + k):
-                        e = v
+            if e is None:                       # an entry naming the path's last folders + file
+                parts = stem.split("\\")
+                for i in range(1, len(parts) - 1):
+                    e = self.pbr.get("\\".join(parts[i:]))
+                    if e is not None:
                         break
             if e is not None:
                 base = "textures\\pbr\\" + stem

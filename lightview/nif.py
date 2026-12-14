@@ -610,9 +610,8 @@ class _Ctx:
             tris = []
             if has_p:
                 for ln in lengths:
-                    pts = r.array("<u2", ln)
-                    tris.extend(_strip_to_tris(pts))
-            d["indices"] = np.array(tris, dtype=np.uint32).reshape(-1)
+                    tris.append(_strip_to_tris(r.array("<u2", ln)))
+            d["indices"] = np.concatenate(tris) if tris else np.zeros(0, np.uint32)
         return d
 
     def _skin_data(self, r):
@@ -658,10 +657,8 @@ class _Ctx:
             has_faces = r.u8()
             tris = None
             if has_faces and ns:
-                acc = []
-                for ln in lengths:
-                    acc.extend(_strip_to_tris(r.array("<u2", ln)))
-                tris = np.array(acc, dtype=np.uint32).reshape(-1)
+                acc = [_strip_to_tris(r.array("<u2", ln)) for ln in lengths]
+                tris = np.concatenate(acc) if acc else np.zeros(0, np.uint32)
             elif has_faces:
                 tris = r.array("<u2", nt * 3).astype(np.uint32)
             has_bi = r.u8()
@@ -779,14 +776,17 @@ def _read_skin_transform(r):
                      np.array(t, dtype=np.float64), float(s))
 
 
-def _strip_to_tris(pts):
-    out = []
-    for k in range(len(pts) - 2):
-        a, b, c = int(pts[k]), int(pts[k + 1]), int(pts[k + 2])
-        if a == b or b == c or a == c:
-            continue
-        out.extend((a, b, c) if k % 2 == 0 else (a, c, b))
-    return out
+def _strip_to_tris(pts) -> np.ndarray:
+    """A triangle strip as triangle indices: odd triangles turned back to the strip's winding, degenerate
+    ones (two corners the same) dropped."""
+    p = np.asarray(pts, dtype=np.uint32)
+    if len(p) < 3:
+        return np.zeros(0, np.uint32)
+    a, b, c = p[:-2], p[1:-1], p[2:]
+    odd = (np.arange(len(a)) % 2) == 1
+    b2, c2 = np.where(odd, c, b), np.where(odd, b, c)
+    keep = (a != b) & (b != c) & (a != c)
+    return np.stack([a, b2, c2], axis=1)[keep].reshape(-1)
 
 
 def _decode_vertices(o: NifObject, verts: bytes, desc: int, nvert: int):
