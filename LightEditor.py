@@ -912,6 +912,39 @@ def _list_preview(label: str, items, show_empty: bool) -> str:
     return f"{label}: {', '.join(vals[:2])}{more}"
 
 
+def _open_path(path):
+    """Open a file or folder with what the system opens it with."""
+    try:
+        if sys.platform == "win32":
+            os.startfile(str(path))
+        else:
+            import subprocess
+            subprocess.Popen(["xdg-open", str(path)])
+    except OSError as e:
+        messagebox.showerror("Could not open", str(e))
+
+
+def _show_in_folder(path):
+    """The file manager at the file's folder, the file selected where the system can."""
+    try:
+        if sys.platform == "win32":
+            import subprocess
+            subprocess.Popen(["explorer", "/select,", str(path)])
+        else:
+            _open_path(pathlib.Path(path).parent)
+    except OSError as e:
+        messagebox.showerror("Could not open", str(e))
+
+
+def _common_folder(paths):
+    if not paths:
+        return None
+    try:
+        return pathlib.Path(os.path.commonpath([str(pathlib.Path(q).parent) for q in paths]))
+    except ValueError:
+        return None
+
+
 class ResultsWindow(ctk.CTkToplevel):
     """Search results as a sortable table (ttk.Treeview) with one edit panel.
 
@@ -1023,6 +1056,7 @@ class ResultsWindow(ctk.CTkToplevel):
         self._tree.bind("<Control-a>", self._select_all)
         self._tree.bind("<Double-1>", self._on_double_click)
         self._tree.bind("<F3>", lambda _e: self._view_3d())
+        self._tree.bind("<Button-3>", self._row_menu)
 
         ctk.CTkLabel(fwrap, text="Loaded files  -  click one to see its lights",
                      font=FONT_SMALL, text_color=TEXT_DIM, anchor="w").pack(fill="x", padx=8, pady=(6, 2))
@@ -1036,6 +1070,9 @@ class ResultsWindow(ctk.CTkToplevel):
         fsb.pack(side="right", fill="y")
         self._files.pack(side="left", fill="both", expand=True)
         self._files.bind("<<TreeviewSelect>>", self._on_file_select)
+        self._files.bind("<Double-1>", self._on_file_double)
+        self._files.bind("<Return>", self._on_file_double)
+        self._files.bind("<Button-3>", self._file_menu)
         self.refresh_files()
 
     # -- The browse list -----------------------------------------------------
@@ -1091,6 +1128,92 @@ class ResultsWindow(ctk.CTkToplevel):
             self._files.selection_set(iid)
             self._files.focus(iid)
             self._files.see(iid)
+
+    def _on_file_double(self, event=None):
+        """A file: its first light opens in the 3D viewer (a folder just opens or closes, as usual)."""
+        iid = self._files.focus()
+        if event is not None and getattr(event, "y", None) is not None and event.type != tk.EventType.KeyPress:
+            iid = self._files.identify_row(event.y) or iid
+        if not iid.startswith("f:"):
+            return None
+        self._view_file(iid)
+        return "break"
+
+    def _view_file(self, iid: str):
+        if self._files.selection() != (iid,):
+            self._files.selection_set(iid)
+            self._on_file_select()
+        if self._all_matches and self._tree.exists("0"):
+            first = self._tree.get_children("")[0]
+            self._tree.selection_set(first)
+            self._tree.focus(first)
+            self._tree.see(first)
+            self._view_3d()
+        else:
+            self._on_log("INFO", "That file has no lights to show in 3D.")
+
+    def _menu(self):
+        return tk.Menu(self, tearoff=0, bg=BG_SURFACE, fg=TEXT_MAIN, activebackground=ACCENT_DIM,
+                       activeforeground="#ffffff", bd=0, relief="flat", font=FONT_SMALL)
+
+    def _file_menu(self, event):
+        iid = self._files.identify_row(event.y)
+        if not iid or iid not in self._file_paths:
+            return
+        self._files.selection_set(iid)
+        self._files.focus(iid)
+        m = self._menu()
+        paths = self._file_paths[iid]
+        if iid.startswith("f:"):
+            f = paths[0]
+            m.add_command(label="View in 3D", command=lambda: self._view_file(iid))
+            m.add_command(label="Show its lights", command=self._on_file_select)
+            m.add_separator()
+            m.add_command(label="Open the file", command=lambda: _open_path(f))
+            m.add_command(label="Show in folder", command=lambda: _show_in_folder(f))
+            m.add_command(label="Copy path", command=lambda: self._copy(str(f)))
+        else:
+            folder = _common_folder(paths)
+            m.add_command(label="Show all their lights", command=self._on_file_select)
+            if folder is not None:
+                m.add_command(label="Open the folder", command=lambda: _open_path(folder))
+                m.add_command(label="Copy folder path", command=lambda: self._copy(str(folder)))
+            m.add_separator()
+            m.add_command(label="Expand all", command=lambda: self._open_all(iid, True))
+            m.add_command(label="Collapse all", command=lambda: self._open_all(iid, False))
+        m.tk_popup(event.x_root, event.y_root)
+        m.grab_release()
+
+    def _row_menu(self, event):
+        iid = self._tree.identify_row(event.y)
+        if not iid:
+            return
+        if iid not in self._tree.selection():
+            self._tree.selection_set(iid)
+        self._tree.focus(iid)
+        f = self._all_matches[int(iid)][0]
+        m = self._menu()
+        m.add_command(label="View in 3D   (F3)", command=self._view_3d)
+        m.add_command(label="Edit values", command=lambda: self._f_light.entry.focus_set())
+        m.add_command(label="Select all   (Ctrl+A)", command=self._select_all)
+        m.add_separator()
+        m.add_command(label="Open the file", command=lambda: _open_path(f))
+        m.add_command(label="Show in folder", command=lambda: _show_in_folder(f))
+        m.add_command(label="Copy path", command=lambda: self._copy(str(f)))
+        m.tk_popup(event.x_root, event.y_root)
+        m.grab_release()
+
+    def _copy(self, text: str):
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self._on_log("INFO", f"Copied: {text}")
+
+    def _open_all(self, iid: str, is_open: bool):
+        stack = [iid]
+        while stack:
+            k = stack.pop()
+            self._files.item(k, open=is_open)
+            stack.extend(self._files.get_children(k))
 
     def _on_file_select(self, _event=None):
         sel = self._files.selection()

@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import collections
 import queue
 import sys
 import threading
@@ -33,6 +34,8 @@ from . import dds, gfx, hud, placer, scene, vfs
 
 WORLD_RADIUS = 2048          # how far around the placement the surroundings reach (game units)
 WORLD_LIMIT = 600            # at most this many objects, nearest first
+TEXTURE_UPLOAD_S = 0.004     # texture uploads per frame stop after this long (the rest: next frame)
+HUD_TEXTURE_COUNT_S = 0.25   # while textures stream in, the HUD's count is redrawn this often
 
 KEYS_HELP = [
     "Left drag: orbit   Right / middle drag: pan   Wheel or Ctrl+right drag: zoom   Click a light: select it (Esc: none)",
@@ -105,6 +108,8 @@ class Viewer:
         # textures decode on every core but one (Pillow and numpy release the GIL while decoding)
         self.tex_pool = ThreadPoolExecutor(max_workers=max(2, min(8, (os.cpu_count() or 4) - 1)))
         self.tex_pending: set = set()
+        self.tex_ready = collections.deque()   # loaded, waiting for their upload
+        self._hud_tex_t = 0.0
         self.tex_failed: dict = {}
         self.worker = threading.Thread(target=self._worker, daemon=True)
         self.worker.start()
@@ -279,6 +284,7 @@ class Viewer:
 
     def _drain(self):
         changed = False
+        hud_changed = False
         while True:
             try:
                 item = self.result_q.get_nowait()
@@ -286,6 +292,8 @@ class Viewer:
                 break
             changed = True
             kind = item[0]
+            if kind != "texture":
+                hud_changed = True
             if kind == "status":
                 self.status = item[1]
                 self.status_color = {"err": hud.ERR, "ok": hud.OK, "warn": hud.WARN}.get(item[2], hud.DIM)
@@ -311,12 +319,25 @@ class Viewer:
             elif kind == "view":
                 self._apply_view(item[1], item[2])
             elif kind == "texture":
-                key, rgba = item[1], item[2]
+                self.tex_ready.append((item[1], item[2]))
+        if self.tex_ready:
+            # a big room's textures arrive together: upload for a few ms a frame, the rest next frame
+            t0 = time.perf_counter()
+            while self.tex_ready and time.perf_counter() - t0 < TEXTURE_UPLOAD_S:
+                key, rgba = self.tex_ready.popleft()
                 self.tex_pending.discard(key)
                 if rgba is not None:
                     self.rend.upload_texture(key, rgba)
+            changed = True
+        if changed and not hud_changed:
+            # only textures came: the scene redraws at once; the HUD's "loading N textures" count
+            # (a ~20 ms rebuild) a few times a second, and once more when the last one is in
+            now = time.perf_counter()
+            if (not self.tex_ready and not self.tex_pending) or now - self._hud_tex_t > HUD_TEXTURE_COUNT_S:
+                self._hud_tex_t = now
+                hud_changed = True
         if changed:
-            self._mark()
+            self._mark(hud_changed)
 
     def _texture_request(self, path):
         p = texture_rel(path)
@@ -1138,6 +1159,9 @@ class Viewer:
             self.world.clear_cache()
             self.rend.drop_textures()        # the same path can be another file in another setup
             self.tex_failed.clear()
+            for key, _rgba in self.tex_ready:
+                self.tex_pending.discard(key)
+            self.tex_ready.clear()
             if self.request:
                 self.ensure_source(self.request[0])
                 self._pending_show = (*self.request, True, self.target_index)

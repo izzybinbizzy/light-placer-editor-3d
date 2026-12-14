@@ -446,12 +446,19 @@ def prepare_vertex_data(nif_file):
 class Mesh:
     __slots__ = ("vao", "shadow_vao", "vbo", "ibo", "model", "normal_mat", "shape", "count",
                  "blend", "center", "textures", "double_sided", "alpha", "name", "lo", "hi",
-                 "emissive_override", "pbr", "local_corners", "context", "shared", "ref_info")
+                 "emissive_override", "pbr", "local_corners", "context", "shared", "ref_info",
+                 "ukey", "uvals")
+
+    def __init__(self):
+        self.ukey = None         # the per-draw uniform values, built on the first draw
+        self.uvals = None
 
 
 class Renderer:
     def __init__(self, ctx: moderngl.Context):
         self.ctx = ctx
+        self._ucache: dict = {}
+        self._ulast: dict = {}           # id(uniform) -> the value last written to it
         sub = {"MAX": MAX_LIGHTS, "FACE": SHADOW_FACE, "SCALED": 0.8 * 70.0 * 70.0}
         self.mesh_prog = ctx.program(vertex_shader=MESH_VS, fragment_shader=MESH_FS % sub)
         self.shadow_prog = ctx.program(vertex_shader=SHADOW_VS, fragment_shader=SHADOW_FS)
@@ -495,14 +502,26 @@ class Renderer:
         self.hud_vao = ctx.vertex_array(self.hud_prog, [(self.hud_vbo, "2f 2f", "in_pos", "in_uv")])
         self.hud_tex = None
 
-    @staticmethod
-    def _set(prog, name, value):
-        if name in prog:
-            u = prog[name]
-            if isinstance(value, (bytes, bytearray)):
-                u.write(value)
-            else:
-                u.value = value
+    def _uniform(self, prog, name):
+        """The program's uniform, looked up once (`name in prog` walks every uniform of it)."""
+        key = (id(prog), name)
+        try:
+            return self._ucache[key]
+        except KeyError:
+            u = self._ucache[key] = prog[name] if name in prog else None
+            return u
+
+    def _set(self, prog, name, value):
+        u = self._uniform(prog, name)
+        if u is None:
+            return
+        if self._ulast.get(id(u)) == value:
+            return                       # it already holds this value
+        self._ulast[id(u)] = value
+        if isinstance(value, (bytes, bytearray)):
+            u.write(value)
+        else:
+            u.value = value
 
     # -- scene -------------------------------------------------------------------
 
@@ -537,6 +556,8 @@ class Renderer:
             for j, b in enumerate(base):
                 m = b if k == 0 else copy.copy(b)
                 m.shared = k > 0
+                m.ukey = None
+                m.uvals = None
                 m.context = True
                 m.ref_info = infos[k] if infos is not None and k < len(infos) else None
                 m.model = mat @ local[j]
@@ -888,9 +909,13 @@ class Renderer:
         else:
             self.black.use(3)
         wire = bool(opts.get("wireframe"))
-        opaque = [m for m in self.meshes if not m.blend]
-        blended = [m for m in self.meshes if m.blend]
+        visible = self._in_view(vp)
+        opaque = [m for m in visible if not m.blend]
+        blended = [m for m in visible if m.blend]
         ctx.disable(moderngl.BLEND)
+        ctx.disable(moderngl.CULL_FACE)
+        self._cull_on = False
+        self._bound = [None] * 5         # the texture on each unit this frame (unit 3: the shadow atlas)
         ctx.wireframe = wire
         for m in opaque:
             self._draw_mesh(m, opts)
@@ -940,6 +965,24 @@ class Renderer:
             self.hud_vao.render(moderngl.TRIANGLE_STRIP)
         ctx.enable(moderngl.DEPTH_TEST)
 
+    def _in_view(self, vp):
+        """The shapes whose box is inside the view (all six planes of the view-projection)."""
+        ms = self.meshes
+        if len(ms) < 32:
+            return ms
+        if getattr(self, "_box_meshes", None) is not ms or len(self._box_lo) != len(ms):
+            self._box_meshes = ms
+            self._box_lo = np.array([m.lo for m in ms], float)
+            self._box_hi = np.array([m.hi for m in ms], float)
+        planes = np.array([vp[3] + vp[0], vp[3] - vp[0], vp[3] + vp[1], vp[3] - vp[1],
+                           vp[3] + vp[2], vp[3] - vp[2]], float)
+        n = planes[:, :3]
+        # the box corner furthest along each plane's normal; outside if even that is behind it
+        far = np.where(n[None, :, :] >= 0, self._box_hi[:, None, :], self._box_lo[:, None, :])
+        d = np.einsum("bpk,pk->bp", far, n) + planes[None, :, 3]
+        keep = np.all(d >= 0, axis=1)
+        return [m for m, k in zip(ms, keep) if k]
+
     def _tex(self, path, fallback):
         if not path:
             return fallback, False
@@ -948,64 +991,91 @@ class Renderer:
 
     def _draw_mesh(self, m: Mesh, opts):
         ctx = self.ctx
-        p = self.mesh_prog
-        sh = m.shape.shader
-        if m.double_sided or opts.get("two_sided"):
-            ctx.disable(moderngl.CULL_FACE)
-        else:
-            ctx.enable(moderngl.CULL_FACE)
-        self._set(p, "u_model", gl_mat(m.model))
-        self._set(p, "u_normal_mat", np.ascontiguousarray(m.normal_mat.astype("f4").T).tobytes())
+        cull = not (m.double_sided or opts.get("two_sided"))
+        if cull != self._cull_on:
+            self._cull_on = cull
+            if cull:
+                ctx.enable(moderngl.CULL_FACE)
+            else:
+                ctx.disable(moderngl.CULL_FACE)
         dt, _ = self._tex(m.textures.get("diffuse"), self.white)
         nt, has_n = self._tex(m.textures.get("normal"), self.flat_normal)
         gt, has_g = self._tex(m.textures.get("glow"), self.black)
         pt, has_p = self._tex(m.textures.get("palette"), self.white)
-        dt.use(0)
-        nt.use(1)
-        gt.use(2)
-        pt.use(4)
+        bound = self._bound
+        for unit, tex in ((0, dt), (1, nt), (2, gt), (4, pt)):
+            if bound[unit] is not tex:
+                bound[unit] = tex
+                tex.use(unit)
+        key = (has_n, has_g, has_p)
+        if m.ukey != key:
+            m.ukey = key
+            m.uvals = self._mesh_uniforms(m, has_n, has_g, has_p)
+        last = self._ulast
+        for u, value in m.uvals:
+            if last.get(id(u)) != value:
+                last[id(u)] = value
+                if isinstance(value, bytes):
+                    u.write(value)
+                else:
+                    u.value = value
+        m.vao.render(moderngl.TRIANGLES, vertices=m.count)
+
+    def _mesh_uniforms(self, m: Mesh, has_n, has_g, has_p):
+        """A shape's per-draw uniform values, as (uniform, value) pairs - built once, not every frame."""
+        p = self.mesh_prog
+        out = []
+
+        def put(name, value):
+            u = self._uniform(p, name)
+            if u is not None:
+                out.append((u, value))
+
+        sh = m.shape.shader
+        put("u_model", gl_mat(m.model))
+        put("u_normal_mat", np.ascontiguousarray(m.normal_mat.astype("f4").T).tobytes())
         effect = sh is not None and sh.kind == "effect"
-        self._set(p, "u_effect", 1 if effect else 0)
-        self._set(p, "u_has_normal", 1 if has_n else 0)
-        self._set(p, "u_has_glow", 1 if has_g else 0)
-        self._set(p, "u_has_palette", 1 if has_p else 0)
+        put("u_effect", 1 if effect else 0)
+        put("u_has_normal", 1 if has_n else 0)
+        put("u_has_glow", 1 if has_g else 0)
+        put("u_has_palette", 1 if has_p else 0)
         f1 = sh.flags1 if sh else 0
         f2 = sh.flags2 if sh else 0
         has_col = m.shape.colors is not None
-        self._set(p, "u_vcol", 1 if (f2 & SF2_VERTEX_COLORS and has_col) else 0)
-        self._set(p, "u_valpha", 1 if (f1 & SF1_VERTEX_ALPHA and has_col) else 0)
+        put("u_vcol", 1 if (f2 & SF2_VERTEX_COLORS and has_col) else 0)
+        put("u_valpha", 1 if (f1 & SF1_VERTEX_ALPHA and has_col) else 0)
         a = m.alpha
-        self._set(p, "u_alpha_test", 1 if (a is not None and a.test) else 0)
-        self._set(p, "u_alpha_func", int(a.test_func) if a is not None else 0)
-        self._set(p, "u_alpha_ref", (a.threshold / 255.0) if a is not None else 0.5)
-        self._set(p, "u_mat_alpha", float(sh.alpha) if (sh and sh.kind == "lighting") else 1.0)
+        put("u_alpha_test", 1 if (a is not None and a.test) else 0)
+        put("u_alpha_func", int(a.test_func) if a is not None else 0)
+        put("u_alpha_ref", (a.threshold / 255.0) if a is not None else 0.5)
+        put("u_mat_alpha", float(sh.alpha) if (sh and sh.kind == "lighting") else 1.0)
         if sh is not None:
             ec = sh.emissive_color
             mult = sh.emissive_mult
             if m.emissive_override is not None:
-                self._set(p, "u_emissive", tuple(float(x) for x in m.emissive_override))
+                put("u_emissive", tuple(float(x) for x in m.emissive_override))
             else:
-                self._set(p, "u_emissive", (ec[0] * mult, ec[1] * mult, ec[2] * mult))
-            self._set(p, "u_own_emit", 1 if (sh.kind == "lighting" and f1 & SF1_OWN_EMIT and not m.pbr) else 0)
-            self._set(p, "u_specular", 1 if (sh.kind == "lighting" and f1 & SF1_SPECULAR and not m.pbr) else 0)
+                put("u_emissive", (ec[0] * mult, ec[1] * mult, ec[2] * mult))
+            put("u_own_emit", 1 if (sh.kind == "lighting" and f1 & SF1_OWN_EMIT and not m.pbr) else 0)
+            put("u_specular", 1 if (sh.kind == "lighting" and f1 & SF1_SPECULAR and not m.pbr) else 0)
             s = sh.specular_strength
             sc = sh.specular_color
-            self._set(p, "u_spec_color", (sc[0] * s, sc[1] * s, sc[2] * s))
-            self._set(p, "u_gloss", float(sh.glossiness))
-            self._set(p, "u_uv_offset", tuple(float(x) for x in sh.uv_offset))
-            self._set(p, "u_uv_scale", tuple(float(x) for x in sh.uv_scale))
-            self._set(p, "u_falloff", tuple(float(x) for x in sh.falloff))
-            self._set(p, "u_use_falloff", 1 if (effect and f1 & SF1_FALLOFF) else 0)
-            self._set(p, "u_greyscale", 1 if (effect and f1 & SF1_GREYSCALE_COLOR) else 0)
+            put("u_spec_color", (sc[0] * s, sc[1] * s, sc[2] * s))
+            put("u_gloss", float(sh.glossiness))
+            put("u_uv_offset", tuple(float(x) for x in sh.uv_offset))
+            put("u_uv_scale", tuple(float(x) for x in sh.uv_scale))
+            put("u_falloff", tuple(float(x) for x in sh.falloff))
+            put("u_use_falloff", 1 if (effect and f1 & SF1_FALLOFF) else 0)
+            put("u_greyscale", 1 if (effect and f1 & SF1_GREYSCALE_COLOR) else 0)
         else:
-            self._set(p, "u_emissive", (0.0, 0.0, 0.0))
-            self._set(p, "u_own_emit", 0)
-            self._set(p, "u_specular", 0)
-            self._set(p, "u_uv_offset", (0.0, 0.0))
-            self._set(p, "u_uv_scale", (1.0, 1.0))
-            self._set(p, "u_use_falloff", 0)
-            self._set(p, "u_greyscale", 0)
-        m.vao.render(moderngl.TRIANGLES, vertices=m.count)
+            put("u_emissive", (0.0, 0.0, 0.0))
+            put("u_own_emit", 0)
+            put("u_specular", 0)
+            put("u_uv_offset", (0.0, 0.0))
+            put("u_uv_scale", (1.0, 1.0))
+            put("u_use_falloff", 0)
+            put("u_greyscale", 0)
+        return out
 
 
 class _GroundShape:
