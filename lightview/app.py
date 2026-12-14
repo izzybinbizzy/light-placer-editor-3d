@@ -45,7 +45,8 @@ KEYS_HELP = [
     "F frame model   L frame light   Tab next light   S solo light   A all groups for this object",
     "R radius rings   M markers   N node points   G grid   H fill light   P shadows   T textures",
     "C surroundings: the objects placed around it in the game   , / . previous / next placement   White dots: click to switch to that lit object",
-    "U clean view   Y sun and sky (morning, noon, evening, night)   K play flicker   O the saved file   F12 picture",
+    "U clean view   Y sun and sky (morning, noon, evening, night)   I the room's lighting template and imagespace",
+    "K play flicker   O the saved file   F12 picture",
     "Ctrl + left drag a light: move it (written into the file)   Ctrl+Z / Ctrl+Y: undo / redo",
     "1 lit   2 unlit   3 normals   4 grey clay   5 reach map   W wireframe   B two-sided   +/- exposure   [ / ] ambient",
     "Up / Down: previous / next entry of the file   PgUp / PgDn: next model / form of this entry   F5 reload   F1 hide help",
@@ -132,7 +133,7 @@ class Viewer:
                      "nodes": False, "grid": True, "headlight": False, "solo": False,
                      "exposure": 1.0, "ambient_level": 1, "wireframe": False, "two_sided": False,
                      "help": True, "world": True, "world_which": 0, "clean": False, "sun": 0,
-                     "animate": False, "saved": False}
+                     "animate": False, "saved": False, "cell_light": True}
         self.ambients = [(0.0, 0.0, 0.0), (0.035, 0.035, 0.045), (0.09, 0.09, 0.1), (0.22, 0.22, 0.24)]
         # camera
         self.target = np.zeros(3)
@@ -788,6 +789,33 @@ class Viewer:
         d = d / max(np.linalg.norm(d), 1e-9)
         self.rend.set_sun(d, tuple(c * power for c in col))
 
+    def cell_uniforms(self):
+        """The shown interior's own lighting for the renderer (celllight.resolve's values), or None when
+        it is switched off (I), the surroundings are off, the place is an exterior or its lighting is not
+        known. Colors are scaled as the placed lights' are (bytes / 255); the directional ambient is
+        reordered so slot k is what a normal facing +X, -X, +Y, -Y, +Z, -Z receives (celllight.py)."""
+        ctx = getattr(self.view, "context", None) if self.view is not None else None
+        L = ctx.get("cell_light") if ctx else None
+        if not L or not self.opts.get("cell_light", True) or not self.opts.get("world"):
+            return None
+        scale = float(ctx.get("scale", 1.0)) or 1.0
+        rot = np.asarray(ctx["world"], float)[:3, :3] / scale       # the shown object's turn in the world
+        d = np.linalg.solve(rot, np.asarray(L["direction"], float))
+        d = d / max(np.linalg.norm(d), 1e-9)
+        c = L["cube"]
+        out = {"cube": [c[1], c[0], c[3], c[2], c[5], c[4]], "to_world": rot,
+               "dir": d, "dir_color": tuple(x * max(L["fade"], 0.0) for x in L["directional"]), "scale": scale}
+        if L["fog_far"] > L["fog_near"] and L["fog_far"] > 0:
+            # measured from the point the camera orbits, not the camera: the orbit camera often stands
+            # outside the room, where no player stands, and the whole room would read as fog from there
+            out["fog"] = {"params": (L["fog_near"], L["fog_far"], L["fog_power"], min(max(L["fog_max"], 0.0), 1.0)),
+                          "near_color": L["fog_near_color"], "far_color": L["fog_far_color"],
+                          "eye": tuple(float(x) for x in self.target)}
+        if L["imagespace"]:
+            amount, r, g, b = L["tint"]
+            out["imagespace"] = {"cinematic": L["cinematic"], "tint": (r, g, b, min(max(amount, 0.0), 1.0))}
+        return out
+
     def _animated_lights(self, t):
         """The LIGH record's flicker / pulse at time t: brightness and a small movement per light (the game's
         own noise is not public; this follows the record's period and amplitudes)."""
@@ -1004,6 +1032,7 @@ class Viewer:
         rows.append((tick(o.get("clean", False), "Clean view: only the scene   (U)"), key(g.KEY_U)))
         sun = self.SUN_STEPS[o["sun"] % len(self.SUN_STEPS)]
         rows.append(("Sun and sky: %s   (Y)" % (sun[0] if sun else "off"), key(g.KEY_Y)))
+        rows.append((tick(o.get("cell_light", True), "The room's lighting template and imagespace   (I)"), key(g.KEY_I)))
         rows.append((tick(o["animate"], "Flicker and pulse playing   (K)"), key(g.KEY_K)))
         rows.append((tick(o["saved"], "The saved file, not the edits   (O)"), key(g.KEY_O)))
         rows.append(("Save a picture   (F12)", key(g.KEY_F12)))
@@ -1159,6 +1188,8 @@ class Viewer:
         elif key == g.KEY_Y:
             o["sun"] = (o["sun"] + 1) % len(self.SUN_STEPS)
             self._apply_sun()
+        elif key == g.KEY_I:
+            o["cell_light"] = not o.get("cell_light", True)
         elif key == g.KEY_K:
             o["animate"] = not o["animate"]
             self._anim_t0 = time.perf_counter()
@@ -1220,6 +1251,15 @@ class Viewer:
                 else:
                     left.add("Surroundings: placement %d of %d (, / .) - %s - %d objects within %d units" % (
                         ctx["which"] + 1, ctx["count"], ctx["where"], ctx["objects"], WORLD_RADIUS), hud.TEXT)
+                    cl = ctx.get("cell_light")
+                    if cl and self.opts.get("cell_light", True):
+                        parts = ["template %s" % cl["template"] if cl["template"] else "the cell's own lighting",
+                                 "imagespace %s" % cl["imagespace"] if cl["imagespace"] else "no imagespace"]
+                        left.add("   room lighting (I): %s" % ", ".join(parts + cl.get("notes", [])), hud.DIM)
+                    elif cl:
+                        left.add("   room lighting off (I): the viewer's own ambient light", hud.DIM)
+                    elif ctx.get("exterior"):
+                        left.add("   outdoors: the game lights it by its weather (Y steps a sun and sky)", hud.DIM)
                     if ctx.get("removed"):
                         pass                                  # the where line already says the game shows nothing
                     elif ctx.get("white"):
@@ -1378,6 +1418,7 @@ class Viewer:
             self.hud_dirty = False
         view, proj, eye = self.matrices(size)
         o = dict(self.opts)
+        o["cell"] = self.cell_uniforms()
         o["ambient"] = self.ambients[self.opts["ambient_level"]]
         sun = self.SUN_STEPS[self.opts["sun"] % len(self.SUN_STEPS)]
         if sun:

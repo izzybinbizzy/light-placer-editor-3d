@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import dds, esp, nif, placer, refs, vfs
+from . import celllight, dds, esp, nif, placer, refs, vfs
 
 
 def texture_rel(path: str) -> str:
@@ -583,6 +583,9 @@ class World:
         elif int(ref["flags"]) & refs.FLAG_DISABLED:
             note = " - starts disabled (a quest turns it on)"
         out["where"] = "cell %s at (%.0f, %.0f, %.0f)%s" % (pl.describe_cell(ref), *(float(x) for x in ref["pos"]), note)
+        # an interior's own lighting: its template's and imagespace's parts too (an exterior's is its weather's)
+        out["cell_light"] = celllight.resolve(pl, self.records, int(ref["cell"])) if int(ref["world"]) < 0 else None
+        out["exterior"] = int(ref["world"]) >= 0
         return out
 
     def build_view(self, t: Target, ref_scale: float = 1.0, only: list | None = None,

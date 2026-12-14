@@ -85,8 +85,40 @@ uniform int u_textures;           // textures on/off
 uniform int u_headlight;
 uniform int u_sun_on; uniform vec3 u_sun_dir; uniform vec3 u_sun_col;
 uniform sampler2D u_sun_shadow; uniform mat4 u_sun_vp; uniform float u_sun_texel; uniform int u_sun_has_shadow;
+// an interior's own lighting (celllight.py): directional ambient (world axes: +X, -X, +Y, -Y, +Z, -Z normals),
+// its directional light, its fog (near, far, power, max; distances in world units) and its imagespace
+uniform int u_cell_on; uniform vec3 u_cube[6]; uniform mat3 u_to_world;
+uniform vec3 u_cdir; uniform vec3 u_cdir_col;
+uniform int u_fog_on; uniform vec4 u_fog; uniform vec3 u_fog_near_col; uniform vec3 u_fog_far_col; uniform float u_world_scale;
+uniform vec3 u_fog_eye;           // where the fog is measured from: the point the camera orbits (where a player would stand)
+uniform int u_is_on; uniform vec3 u_cine; uniform vec4 u_tint;
 in vec3 v_wpos; in vec3 v_nrm; in vec3 v_tan; in vec3 v_bit; in vec2 v_uv; in vec4 v_col;
 out vec4 f_color;
+
+vec3 cube_ambient(vec3 n) {
+    vec3 w = normalize(u_to_world * n);
+    vec3 s = w * w;
+    return s.x * (w.x > 0.0 ? u_cube[0] : u_cube[1]) + s.y * (w.y > 0.0 ? u_cube[2] : u_cube[3])
+         + s.z * (w.z > 0.0 ? u_cube[4] : u_cube[5]);
+}
+// fog, then the imagespace's cinematic and tint, on the finished (display) color
+vec3 cell_post(vec3 c) {
+    if (u_cell_on == 0) return c;
+    if (u_fog_on == 1) {
+        float dist = length(u_fog_eye - v_wpos) * u_world_scale;
+        float t = clamp((dist - u_fog.x) / max(u_fog.y - u_fog.x, 1.0), 0.0, 1.0);
+        float f = min(pow(t, max(u_fog.z, 0.01)), u_fog.w);
+        c = mix(c, mix(u_fog_near_col, u_fog_far_col, t), f);
+    }
+    if (u_is_on == 1) {
+        float lum = dot(c, vec3(0.2125, 0.7154, 0.0721));
+        c = mix(vec3(lum), c, u_cine.x);
+        c = mix(c, u_tint.rgb * lum, u_tint.a);
+        c *= u_cine.y;
+        c = mix(vec3(0.5), c, u_cine.z);
+    }
+    return clamp(c, 0.0, 1.0);
+}
 
 vec3 aces(vec3 x) {
     const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
@@ -190,7 +222,7 @@ void main() {
             a *= mix(u_falloff.z, u_falloff.w, t);
         }
         vec3 lin = pow(max(col, 0.0), vec3(2.2)) * u_exposure;
-        f_color = vec4(pow(aces(lin), vec3(1.0 / 2.2)), clamp(a, 0.0, 1.0));
+        f_color = vec4(cell_post(pow(aces(lin), vec3(1.0 / 2.2))), clamp(a, 0.0, 1.0));
         return;
     }
 
@@ -214,7 +246,8 @@ void main() {
         return;
     }
     vec3 V = normalize(u_eye - v_wpos);
-    vec3 acc = u_ambient * albedo;
+    vec3 acc = (u_cell_on == 1 ? cube_ambient(n) : u_ambient) * albedo;
+    if (u_cell_on == 1) acc += albedo * u_cdir_col * max(dot(n, u_cdir), 0.0);
     if (u_headlight == 1) acc += albedo * 0.55 * max(dot(n, V), 0.0);
     int count = light_count.x;
     for (int i = 0; i < count; i++) {
@@ -262,7 +295,7 @@ void main() {
     if (u_has_glow == 1 && u_textures == 1) emit = pow(texture(u_glow, uv).rgb, vec3(2.2)) * u_emissive;
     else if (u_own_emit == 1) emit = pow(max(u_emissive, 0.0), vec3(2.2));
     vec3 lin = (acc + emit) * u_exposure;
-    f_color = vec4(pow(aces(lin), vec3(1.0 / 2.2)), alpha);
+    f_color = vec4(cell_post(pow(aces(lin), vec3(1.0 / 2.2))), alpha);
 }
 """
 
@@ -1043,6 +1076,32 @@ class Renderer:
 
     # -- frame -------------------------------------------------------------------
 
+    def _set_cell(self, p, cell):
+        """An interior's lighting (app.py's cell_uniforms: colors scaled as the placed lights' are, the
+        directional light already turned into the shown object's space), or None: the viewer's own
+        ambient, no fog, no imagespace."""
+        if not cell:
+            self._set(p, "u_cell_on", 0)
+            return
+        self._set(p, "u_cell_on", 1)
+        self._set(p, "u_cube", [tuple(float(x) for x in c) for c in cell["cube"]])
+        self._set(p, "u_to_world", tuple(float(x) for x in np.asarray(cell["to_world"], float).T.ravel()))
+        self._set(p, "u_cdir", tuple(float(x) for x in cell["dir"]))
+        self._set(p, "u_cdir_col", tuple(float(x) for x in cell["dir_color"]))
+        fog = cell.get("fog")
+        self._set(p, "u_fog_on", 1 if fog else 0)
+        if fog:
+            self._set(p, "u_fog", tuple(float(x) for x in fog["params"]))
+            self._set(p, "u_fog_near_col", tuple(float(x) for x in fog["near_color"]))
+            self._set(p, "u_fog_far_col", tuple(float(x) for x in fog["far_color"]))
+            self._set(p, "u_world_scale", float(cell.get("scale", 1.0)))
+            self._set(p, "u_fog_eye", tuple(float(x) for x in fog["eye"]))
+        im = cell.get("imagespace")
+        self._set(p, "u_is_on", 1 if im else 0)
+        if im:
+            self._set(p, "u_cine", tuple(float(x) for x in im["cinematic"]))
+            self._set(p, "u_tint", tuple(float(x) for x in im["tint"]))
+
     def render(self, fbo, size, view, proj, eye, opts):
         ctx = self.ctx
         if self.shadow_dirty:
@@ -1065,6 +1124,7 @@ class Renderer:
         self._set(p, "u_reach_light", int(opts.get("reach_light", -1)))
         self._set(p, "u_textures", 1 if opts.get("textures", True) else 0)
         self._set(p, "u_headlight", 1 if opts.get("headlight") else 0)
+        self._set_cell(p, opts.get("cell"))
         sun = getattr(self, "sun", None)
         self._set(p, "u_sun_on", 1 if sun is not None else 0)
         if sun is not None:

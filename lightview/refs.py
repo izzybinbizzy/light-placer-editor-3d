@@ -24,8 +24,8 @@ import numpy as np
 
 from .vfs import cache_dir
 
-CACHE_VERSION = 5                # 5: master names read in full (4 cut them at 64 characters)
-MERGED_FORMAT = 2                # the merged load-order file's own layout (2: removed references kept apart)
+CACHE_VERSION = 6                # 6: each cell's lighting (XCLL), lighting template and imagespace
+MERGED_FORMAT = 3                # the merged load-order file's own layout (3: the cells' lighting)
 UDR_Z = -30000.0                 # xEdit's undelete-and-disable parks a removed reference here, initially disabled
 FLAG_DELETED = 0x20
 FLAG_DISABLED = 0x800
@@ -39,8 +39,13 @@ NAME_LEN = 64
 
 _DT = np.dtype([("ref", "<u4"), ("base", "<u4"), ("cell", "<u4"), ("world", "<u4"),
                 ("pos", "<f4", 3), ("rot", "<f4", 3), ("scale", "<f4"), ("flags", "<u4")])
-# every CELL: its grid spot (exteriors) and editor ID; xy = 0 for an interior
-_CELL_DT = np.dtype([("cell", "<u4"), ("x", "<i4"), ("y", "<i4"), ("xy", "u1"), ("edid", "S%d" % NAME_LEN)])
+XCLL_SIZE = 92                   # a cell's lighting (SSE); an older 64-byte one is kept as far as it goes
+CELL_INTERIOR = 0x01             # CELL DATA: the cell is an interior
+# every CELL: its grid spot (exteriors) and editor ID; xy = 0 for an interior. Interiors also keep their
+# lighting as the plugin wrote it: XCLL's bytes (lsize of them), the lighting template (LTMP) and the
+# imagespace (XCIM), raw form ids (0 = none)
+_CELL_DT = np.dtype([("cell", "<u4"), ("x", "<i4"), ("y", "<i4"), ("xy", "u1"), ("edid", "S%d" % NAME_LEN),
+                     ("inside", "u1"), ("xcll", "u1", XCLL_SIZE), ("lsize", "u1"), ("ltmp", "<u4"), ("xcim", "<u4")])
 # every LAND: its place in the plugin, read only when drawn
 _LAND_DT = np.dtype([("land", "<u4"), ("cell", "<u4"), ("world", "<u4"), ("flags", "<u4"), ("at", "<u8")])
 # every WRLD: its parent worldspace and what it takes from it
@@ -164,7 +169,15 @@ def _walk(buf, pos, end, world, cell, out):
             data = _body(buf, body, size, flags) or b""
             xy = _sub(data, b"XCLC", 8) if world else None
             x, y = struct.unpack_from("<ii", xy) if xy is not None else (0, 0)
-            out["cells"].append((fid, x, y, 1 if xy is not None else 0, _name(_sub(data, b"EDID", 1))))
+            cflags = _sub(data, b"DATA", 1)
+            inside = 1 if (not world and cflags is not None and cflags[0] & CELL_INTERIOR) else 0
+            xcll = (_sub(data, b"XCLL", 40) or b"")[:XCLL_SIZE] if inside else b""
+            ltmp = _sub(data, b"LTMP", 4) if inside else None
+            xcim = _sub(data, b"XCIM", 4) if inside else None
+            out["cells"].append((fid, x, y, 1 if xy is not None else 0, _name(_sub(data, b"EDID", 1)), inside,
+                                 tuple(xcll.ljust(XCLL_SIZE, b"\0")), len(xcll),
+                                 struct.unpack_from("<I", ltmp)[0] if ltmp else 0,
+                                 struct.unpack_from("<I", xcim)[0] if xcim else 0))
         elif sig == b"WRLD":
             data = _body(buf, body, size, flags) or b""
             parent = _sub(data, b"WNAM", 4)
@@ -368,8 +381,12 @@ class Placements:
                 parts.append(g)
             if len(ct):
                 c = np.zeros(len(ct), dtype=[("cell", "<i8"), ("x", "<i4"), ("y", "<i4"), ("xy", "u1"),
-                                             ("edid", "S%d" % NAME_LEN)])
+                                             ("edid", "S%d" % NAME_LEN), ("inside", "u1"), ("xcll", "u1", XCLL_SIZE),
+                                             ("lsize", "u1"), ("ltmp", "<i8"), ("xcim", "<i8")])
                 c["cell"], c["x"], c["y"], c["xy"], c["edid"] = glob(ct["cell"]), ct["x"], ct["y"], ct["xy"], ct["edid"]
+                c["inside"], c["xcll"], c["lsize"] = ct["inside"], ct["xcll"], ct["lsize"]
+                c["ltmp"] = np.where(ct["ltmp"] == 0, -1, glob(ct["ltmp"]))
+                c["xcim"] = np.where(ct["xcim"] == 0, -1, glob(ct["xcim"]))
                 cparts.append(c)
             if len(lt):
                 lg = np.zeros(len(lt), dtype=[("land", "<i8"), ("cell", "<i8"), ("world", "<i8"), ("flags", "<u4"),
@@ -403,13 +420,19 @@ class Placements:
         self.refs = allr
         # cells and worldspaces: later plugins override earlier ones
         self.cell_xy, self.cell_name = {}, {}
+        # an interior's lighting as the last plugin to touch the cell wrote it: (XCLL bytes, template, imagespace)
+        self.cell_light = {}
         for c in cparts:
-            for cell, x, y, has, edid in zip(c["cell"].tolist(), c["x"].tolist(), c["y"].tolist(),
-                                             c["xy"].tolist(), c["edid"].tolist()):
+            for k, (cell, x, y, has, edid) in enumerate(zip(c["cell"].tolist(), c["x"].tolist(), c["y"].tolist(),
+                                                            c["xy"].tolist(), c["edid"].tolist())):
                 if has:
                     self.cell_xy[cell] = (x, y)
                 if edid:
                     self.cell_name[cell] = edid.decode("cp1252", "replace")
+                if c["inside"][k]:
+                    self.cell_light[cell] = (bytes(c["xcll"][k][:int(c["lsize"][k])]), int(c["ltmp"][k]), int(c["xcim"][k]))
+                else:
+                    self.cell_light.pop(cell, None)
         self.worlds = {}            # world -> (parent or -1, parent flags, editor ID)
         for w in wparts:
             for world, parent, pf, edid in zip(w["world"].tolist(), w["parent"].tolist(),
@@ -463,6 +486,11 @@ class Placements:
         w_keys = list(self.worlds.keys())
         c_keys = list(self.cell_xy.keys())
         n_keys = list(self.cell_name.keys())
+        l_keys = list(self.cell_light.keys())
+        l_bytes = np.zeros((len(l_keys), XCLL_SIZE), np.uint8)
+        for i, k in enumerate(l_keys):
+            raw = self.cell_light[k][0]
+            l_bytes[i, :len(raw)] = np.frombuffer(raw, np.uint8)
         order_ids = sorted(self.paths)
         tables = {
             "stamp": np.array([stamp]),
@@ -478,6 +506,11 @@ class Placements:
             "cell_xy": np.array([self.cell_xy[k] for k in c_keys], np.int64).reshape(-1, 2),
             "name_keys": np.array(n_keys, np.int64),
             "name_vals": np.array([self.cell_name[k] for k in n_keys], dtype=str),
+            "light_keys": np.array(l_keys, np.int64),
+            "light_xcll": l_bytes,
+            "light_size": np.array([len(self.cell_light[k][0]) for k in l_keys], np.int64),
+            "light_ltmp": np.array([self.cell_light[k][1] for k in l_keys], np.int64),
+            "light_xcim": np.array([self.cell_light[k][2] for k in l_keys], np.int64),
             "land_worlds": np.array(sorted(self.worlds_with_land), np.int64),
             "plugin_ids": np.array(order_ids, np.int64),
             "plugin_paths": np.array([self.paths[i] for i in order_ids], dtype=str),
@@ -512,6 +545,9 @@ class Placements:
                     z["worlds_names"].tolist())}
                 self.cell_xy = {int(k): (int(x), int(y)) for k, (x, y) in zip(z["cell_keys"].tolist(), z["cell_xy"].tolist())}
                 self.cell_name = dict(zip(z["name_keys"].tolist(), z["name_vals"].tolist()))
+                self.cell_light = {int(k): (bytes(raw[:int(n)]), int(t), int(i)) for k, raw, n, t, i in zip(
+                    z["light_keys"].tolist(), z["light_xcll"], z["light_size"].tolist(), z["light_ltmp"].tolist(),
+                    z["light_xcim"].tolist())}
                 self.worlds_with_land = set(z["land_worlds"].tolist())
                 ids = z["plugin_ids"].tolist()
                 self.paths = dict(zip(ids, z["plugin_paths"].tolist()))

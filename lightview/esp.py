@@ -7,6 +7,8 @@ Plugin (ESM / ESP / ESL) reader: just the records a Light Placer preview needs.
 - every object with a model: editor ID + MODL (ARMO: its world model MOD2 and its
   armatures; ARMA: MOD2; RFCT: its art object; FLOR / TREE: whether it has a
   produce item, which makes Light Placer points follow the harvest switch).
+- LGTM (lighting templates) and IMGS (imagespaces), for an interior's own lighting
+  (celllight.py).
 
 Only the wanted top-level groups are read; every other group is skipped by its
 size. Results are cached on disk per plugin (keyed by size + time). The load
@@ -28,7 +30,7 @@ MODEL_SIGS = {b"STAT", b"MSTT", b"MISC", b"ACTI", b"FURN", b"CONT", b"DOOR", b"F
               b"WEAP", b"AMMO", b"BOOK", b"INGR", b"ALCH", b"SCRL", b"SLGM", b"KEYM", b"IDLM",
               b"TACT", b"ARTO", b"PROJ", b"EXPL", b"HAZD", b"ADDN", b"MOVS", b"BPTD", b"GRAS",
               b"ARMO", b"ARMA", b"RFCT", b"LIGH", b"SPGD", b"TXST", b"LVLI", b"SCOL", b"APPA"}
-WANTED = MODEL_SIGS | {LIGHT_SIG, b"LTEX"}
+WANTED = MODEL_SIGS | {LIGHT_SIG, b"LTEX", b"LGTM", b"IMGS"}
 
 FLAG_ESM = 0x1
 FLAG_COMPRESSED = 0x40000
@@ -59,7 +61,7 @@ LIGHT_FLAG_NAMES = [
     (LF_LINEAR, "Linear (CS)"),
 ]
 
-CACHE_VERSION = 5                # 5: apparatus (APPA) records read too
+CACHE_VERSION = 6                # 6: lighting templates (LGTM) and imagespaces (IMGS) read too
 
 
 def _zstr(b: bytes) -> str:
@@ -119,6 +121,20 @@ def _parse_record(sig: bytes, data: bytes):
             out["diffuse"] = _zstr(d)
         elif s == b"PFIG" and sig in (b"FLOR", b"TREE") and len(d) >= 4:
             out["produce"] = struct.unpack_from("<I", d)[0]
+        # a lighting template: its DATA (the cell lighting layout, read by celllight.py) and its six
+        # directional ambient colors (DALC)
+        elif s == b"DATA" and sig == b"LGTM" and len(d) >= 40:
+            out["lgtm"] = bytes(d)
+        elif s == b"DALC" and sig == b"LGTM" and len(d) >= 24:
+            out["dalc"] = bytes(d)
+        # an imagespace: HDR (HNAM, 9 floats), cinematic (CNAM: saturation, brightness, contrast), tint
+        # (TNAM: amount, red, green, blue)
+        elif s == b"HNAM" and sig == b"IMGS" and len(d) >= 36:
+            out["hdr"] = struct.unpack_from("<9f", d)
+        elif s == b"CNAM" and sig == b"IMGS" and len(d) >= 12:
+            out["cinematic"] = struct.unpack_from("<3f", d)
+        elif s == b"TNAM" and sig == b"IMGS" and len(d) >= 16:
+            out["tint"] = struct.unpack_from("<4f", d)
     if armas:
         out["armas"] = armas
     return edid, out
