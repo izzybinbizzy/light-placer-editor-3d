@@ -556,12 +556,15 @@ class World:
                 lit = lit_cache[(bk, model)] = bool(self.entries_for_object(bk, model))
             entry[1].append((int(r["key"]), bk, model, lit))   # what a click on this copy names
         n = 0
+        nifs = {}
         for model, (mats, infos) in by_model.items():
             nf, _origin, err = self.load_nif(model)
             if nf is not None:
                 out["groups"].append((nf, mats, infos))
+                nifs[model] = nf
                 n += len(mats)
         out["objects"] = n
+        out["room_lights"] = self.room_lights(pl, ref, near, inv, scale, by_model, nifs, t)
         out["ground"] = []
         for c in refs.ground_cells(pl, ref, radius):
             key = "__land__%d_%d_%d" % c["key"]
@@ -586,6 +589,68 @@ class World:
         # an interior's own lighting: its template's and imagespace's parts too (an exterior's is its weather's)
         out["cell_light"] = celllight.resolve(pl, self.records, int(ref["cell"]), ref) if int(ref["world"]) < 0 else None
         out["exterior"] = int(ref["world"]) >= 0
+        return out
+
+    def room_lights(self, pl, ref, near, inv, scale, by_model, nifs, target) -> list:
+        """The lights the game places around the shown object, in its own space: every light reference (a placed LIGH,
+        with its own radius and XLIG fade / fov / shadow bias overrides) and every Light Placer light of the loaded files on
+        the other placed objects, each kept to its whiteList / blackList. Nearest first; the shown object's own lights are
+        the view's, not these."""
+        out = []
+        rec = self.records
+        tscale = scale if scale > 1e-4 else 1.0
+        # placed light references
+        for r in near:
+            bk = pl.form_key(int(r["base"]))
+            lrec = rec.get(bk) if bk else None
+            if not lrec or lrec.get("sig") != "LIGH" or "light" not in lrec:
+                continue
+            L = lrec["light"]
+            if L["flags"] & esp.LF_OFF_BY_DEFAULT:
+                continue                                  # starts off in game
+            rad_o, fov_o, fade_o, bias = pl.lightx.get(int(r["key"]), (0.0, 0.0, 0.0, 0.0)) if hasattr(pl, "lightx") else (0.0,) * 4
+            m = inv @ refs.ref_matrix(r["pos"], r["rot"], 1.0)
+            # XRDS on a light reference is an offset to the record's radius (Skyrim.esm: 7,227 of 25,346 are negative)
+            out.append(placer.placed_reference_light(lrec, bk, rec, m, max(float(L["radius"]) + rad_o, 0.0) / tscale,
+                                                     float(lrec.get("fade", 1.0)) + fade_o, fov_o, bias,
+                                                     "room light %s" % rec.describe(bk), int(r["key"])))
+        # Light Placer lights of the loaded files on the other placed objects
+        near_by_key = {int(k): i for i, k in enumerate(near["key"].tolist())}
+        for model, (mats, infos) in by_model.items():
+            nf = nifs.get(model)
+            if nf is None:
+                continue
+            for mat, (key, bk, _m, lit) in zip(mats, infos):
+                if not lit or (target.form_key is not None and bk == target.form_key) or \
+                        (target.kind == "model" and target.model and model.lower() == target.model.lower()):
+                    continue                              # the shown object's own lights are the view's
+                if key not in near_by_key:
+                    continue
+                rr = near[near_by_key[key]]
+                sc = float(rr["scale"]) if np.isfinite(rr["scale"]) and rr["scale"] > 1e-4 else 1.0
+                settings = placer.Settings(self.lp_settings.radius_mult, self.lp_settings.fade_mult, sc / tscale, 1.0 / tscale)
+                unscale = refs.ref_matrix((0, 0, 0), (0, 0, 0), 1.0 / sc)
+                for g in self.entries_for_object(bk, model):
+                    white, black = self.filter_forms(*g)
+                    ints = lambda keys: {v for v in (pl.form_int(k) for k in keys) if v is not None}
+                    w_i, b_i = ints(white), ints(black)
+                    here = {int(rr["key"]), int(rr["base"]), int(rr["cell"]), int(rr["world"])}
+                    if (w_i and not (w_i & here)) or (b_i & here):
+                        continue
+                    le = self.dataset.lights_entry(*g)
+                    if le is None:
+                        continue
+                    lights, _rep = placer.place_group(nf, g, le, rec, settings, follow_switch=rec.has_produce(bk))
+                    for L in lights:
+                        p = mat @ np.r_[L.position, 1.0]
+                        L.position = p[:3]
+                        rot = (mat @ unscale)[:3, :3]
+                        rot = rot / max(np.linalg.norm(rot[:, 0]), 1e-9)
+                        L.rotation = rot @ L.rotation
+                        L.attach = "room: %s on %s" % (L.attach, model.split("\\")[-1])
+                        L.edit_kind = ""                  # moved in its own entry's view, not here
+                        out.append(L)
+        out.sort(key=lambda L: float(np.linalg.norm(L.position)))
         return out
 
     def build_view(self, t: Target, ref_scale: float = 1.0, only: list | None = None,

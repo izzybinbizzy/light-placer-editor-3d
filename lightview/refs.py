@@ -24,8 +24,8 @@ import numpy as np
 
 from .vfs import cache_dir
 
-CACHE_VERSION = 7                # 7: room markers with their boxes and lighting (6: each cell's lighting)
-MERGED_FORMAT = 4                # the merged load-order file's own layout (4: room markers; 3: the cells' lighting)
+CACHE_VERSION = 8                # 8: a light reference's radius / XLIG overrides (7: room markers; 6: each cell's lighting)
+MERGED_FORMAT = 5                # the merged load-order file's own layout (5: light overrides; 4: room markers; 3: the cells' lighting)
 UDR_Z = -30000.0                 # xEdit's undelete-and-disable parks a removed reference here, initially disabled
 FLAG_DELETED = 0x20
 FLAG_DISABLED = 0x800
@@ -43,6 +43,9 @@ ROOM_MARKER = 0x1F               # Skyrim.esm's RoomMarker static (LumaUtil Obje
 # every room marker: its box (half sizes) and its own lighting template / imagespace (raw ids, 0 = none)
 _ROOM_DT = np.dtype([("ref", "<u4"), ("base", "<u4"), ("cell", "<u4"), ("pos", "<f4", 3), ("rot", "<f4", 3),
                      ("scale", "<f4"), ("half", "<f4", 3), ("data", "u1"), ("ltmp", "<u4"), ("xcim", "<u4")])
+# a reference's own light overrides: XRDS (its radius, 0 = the record's) and XLIG (fov and fade offsets, shadow depth bias)
+_LIGHTX_DT = np.dtype([("ref", "<u4"), ("radius", "<f4"), ("fov", "<f4"), ("fade", "<f4"), ("bias", "<f4")])
+_LIGHTX_GDT = np.dtype([("key", "<i8"), ("radius", "<f4"), ("fov", "<f4"), ("fade", "<f4"), ("bias", "<f4"), ("src", "<i4")])
 XCLL_SIZE = 92                  # a cell's lighting (SSE); an older 64-byte one is kept as far as it goes
 CELL_INTERIOR = 0x01             # CELL DATA: the cell is an interior
 # every CELL: its grid spot (exteriors) and editor ID; xy = 0 for an interior. Interiors also keep their
@@ -113,6 +116,10 @@ def _parse_refr(data: bytes, room=None):
         elif room is not None:
             if sig == b"XPRM" and len(d) >= 12:
                 room["half"] = struct.unpack_from("<3f", d)
+            elif sig == b"XRDS" and len(d) >= 4:
+                room["lradius"] = struct.unpack_from("<f", d)[0]
+            elif sig == b"XLIG" and len(d) >= 12:
+                room["xlig"] = struct.unpack_from("<3f", d)[0:2] + ((struct.unpack_from("<f", d, 12)[0],) if len(d) >= 16 else (0.0,))
             elif sig in (b"XRMR", b"LNAM", b"INAM"):
                 room["data"] = 1
                 if sig == b"LNAM" and len(d) >= 4:
@@ -124,7 +131,7 @@ def _parse_refr(data: bytes, room=None):
 
 def read_refs(path: str):
     """(masters, REFRs, CELLs, LANDs, WRLDs) of one plugin."""
-    out = {"rows": [], "cells": [], "lands": [], "worlds": [], "rooms": []}
+    out = {"rows": [], "cells": [], "lands": [], "worlds": [], "rooms": [], "lightx": []}
     with open(path, "rb") as f:
         buf = f.read()
     if buf[:4] != b"TES4" or len(buf) < 24:
@@ -149,7 +156,8 @@ def read_refs(path: str):
     lands = np.array(out["lands"], dtype=_LAND_DT) if out["lands"] else np.zeros(0, dtype=_LAND_DT)
     worlds = np.array(out["worlds"], dtype=_WRLD_DT) if out["worlds"] else np.zeros(0, dtype=_WRLD_DT)
     rooms = np.array(out["rooms"], dtype=_ROOM_DT) if out["rooms"] else np.zeros(0, dtype=_ROOM_DT)
-    return masters, rows, cells, lands, worlds, rooms
+    lightx = np.array(out["lightx"], dtype=_LIGHTX_DT) if out["lightx"] else np.zeros(0, dtype=_LIGHTX_DT)
+    return masters, rows, cells, lands, worlds, rooms, lightx
 
 
 def _walk(buf, pos, end, world, cell, out):
@@ -178,11 +186,14 @@ def _walk(buf, pos, end, world, cell, out):
             data = _body(buf, body, size, flags)
             if data is None:
                 continue
-            room = {} if b"XPRM" in data else None
+            room = {} if (b"XPRM" in data or b"XRDS" in data or b"XLIG" in data) else None
             base, p, r, s = _parse_refr(data, room)
             if p is not None:
                 out["rows"].append((fid, base, cell, world, p, r, s, flags))
                 # a room marker (the RoomMarker base, 0x1F of the first file) with a box: kept for the rooms' lighting
+                if room and ("lradius" in room or "xlig" in room):
+                    fov, fade, bias = room.get("xlig", (0.0, 0.0, 0.0))
+                    out["lightx"].append((fid, room.get("lradius", 0.0), fov, fade, bias))
                 if room and "half" in room and (base & 0xFFFFFF) == ROOM_MARKER:
                     out["rooms"].append((fid, base, cell, p, r, s, room["half"], room.get("data", 0),
                                          room.get("ltmp", 0), room.get("xcim", 0)))
@@ -343,15 +354,15 @@ def _cached(path: str):
         try:
             with np.load(f, allow_pickle=False) as z:
                 if np.array_equal(z["stamp"], stamp):
-                    return ([str(x) for x in z["masters"]], z["refs"], z["cells"], z["lands"], z["worlds"], z["rooms"])
+                    return ([str(x) for x in z["masters"]], z["refs"], z["cells"], z["lands"], z["worlds"], z["rooms"], z["lightx"])
         except (OSError, ValueError, KeyError):
             pass
     tables = read_refs(path)
-    masters, rows, cells, lands, worlds, rooms = tables
+    masters, rows, cells, lands, worlds, rooms, lightx = tables
     tmp = f[:-4] + " tmp %d.npz" % os.getpid()        # two viewers never share a half-written file
     try:
         np.savez(tmp, stamp=stamp, masters=np.array(masters, dtype=str), refs=rows, cells=cells,
-                 lands=lands, worlds=worlds, rooms=rooms)
+                 lands=lands, worlds=worlds, rooms=rooms, lightx=lightx)
         os.replace(tmp, f)
     except OSError:
         try:
@@ -378,7 +389,7 @@ class Placements:
         if self._load_merged(stamp):
             return
         self.masters, self.paths = {}, {}
-        parts, cparts, lparts, wparts, rparts = [], [], [], [], []
+        parts, cparts, lparts, wparts, rparts, xparts = [], [], [], [], [], []
         total = len(source.plugins)
         for i, name in enumerate(source.plugins):
             if progress and (i % 10 == 0 or i == total - 1):
@@ -387,7 +398,7 @@ class Placements:
             if not path:
                 continue
             try:
-                masters, t, ct, lt, wt, rt = _cached(path)
+                masters, t, ct, lt, wt, rt, xt = _cached(path)
             except (OSError, ValueError, struct.error):
                 continue
             own = self.index[name.lower()]
@@ -435,6 +446,11 @@ class Placements:
                 rg["ltmp"] = np.where(rt["ltmp"] == 0, -1, glob(rt["ltmp"]))
                 rg["xcim"] = np.where(rt["xcim"] == 0, -1, glob(rt["xcim"]))
                 rparts.append(rg)
+            if len(xt):
+                xg = np.zeros(len(xt), dtype=_LIGHTX_GDT)
+                xg["key"], xg["src"] = glob(xt["ref"]), own
+                xg["radius"], xg["fov"], xg["fade"], xg["bias"] = xt["radius"], xt["fov"], xt["fade"], xt["bias"]
+                xparts.append(xg)
         self.removed = np.zeros(0, dtype=_ROW_DT)       # the placement before the removal, per removed key
         if parts:
             every = np.concatenate(parts)
@@ -453,6 +469,15 @@ class Placements:
             allr = np.zeros(0, dtype=_ROW_DT)
         self.refs = allr
         # room markers: the last plugin's version of each, the ones still placed, RoomMarker bases only
+        # a light reference's own overrides: the last plugin's version of each reference (a later one without them has none)
+        self.lightx = {}
+        if xparts and len(allr):
+            winner = dict(zip(allr["key"].tolist(), allr["src"].tolist()))
+            xa = np.concatenate(xparts)
+            for k, s, r, fv, fd, bi in zip(xa["key"].tolist(), xa["src"].tolist(), xa["radius"].tolist(), xa["fov"].tolist(),
+                                          xa["fade"].tolist(), xa["bias"].tolist()):
+                if winner.get(k) == s:
+                    self.lightx[k] = (r, fv, fd, bi)
         room_base = self.form_int(("skyrim.esm", ROOM_MARKER))
         self.rooms = np.zeros(0, dtype=_ROOM_GDT)
         if rparts and room_base is not None:
@@ -542,6 +567,8 @@ class Placements:
             "refs": self.refs,
             "removed": self.removed,
             "rooms": self.rooms,
+            "lightx_keys": np.array(list(self.lightx.keys()), np.int64),
+            "lightx_vals": np.array(list(self.lightx.values()), np.float32).reshape(-1, 4),
             "ground_keys": np.array(g_keys, np.int64).reshape(-1, 3),
             "ground_vals": np.array(g_vals, np.int64).reshape(-1, 2),
             "worlds_keys": np.array(w_keys, np.int64),
@@ -586,6 +613,7 @@ class Placements:
                 self.refs = z["refs"]
                 self.removed = z["removed"]
                 self.rooms = z["rooms"]
+                self.lightx = {int(k): tuple(float(x) for x in v) for k, v in zip(z["lightx_keys"].tolist(), z["lightx_vals"].tolist())}
                 self.ground = {(int(a), int(b), int(c)): (int(o), int(at))
                                for (a, b, c), (o, at) in zip(z["ground_keys"].tolist(), z["ground_vals"].tolist())}
                 self.worlds = {int(k): (int(p), int(fl), str(nm)) for k, p, fl, nm in zip(

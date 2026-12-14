@@ -254,7 +254,7 @@ def _draw(out, g, w, h, panels):
             x = 10 if anchor in ("tl", "bl") else w - pw - 10
             y = 10 if anchor in ("tl", "tr") else h - ph - 10
             y = max(y, 10)
-        ph = min(ph, h - 20)
+        ph = min(ph, h - 20, getattr(panel, "max_h", None) or h)
         if panel.key is not None:
             HEADERS[panel.key] = (x, y, x + pw, min(y + 7 + head_rows * lh, y + ph))
         if panel.border is not None:

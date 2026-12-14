@@ -45,7 +45,7 @@ KEYS_HELP = [
     "F frame model   L frame light   Tab next light   S solo light   A all groups for this object",
     "R radius rings   M markers   N node points   G grid   H fill light   P shadows   T textures",
     "C surroundings: the objects placed around it in the game   , / . previous / next placement   White dots: click to switch to that lit object",
-    "U clean view   Y sun and sky (morning, noon, evening, night)   I the room's lighting template and imagespace",
+    "U clean view   Y sun and sky (morning, noon, evening, night)   I the room's lighting template and imagespace   J the room's placed lights",
     "K play flicker   O the saved file   F12 picture",
     "Ctrl + left drag a light: move it (written into the file)   Ctrl+Z / Ctrl+Y: undo / redo",
     "1 lit   2 unlit   3 normals   4 grey clay   5 reach map   W wireframe   B two-sided   +/- exposure   [ / ] ambient",
@@ -133,7 +133,7 @@ class Viewer:
                      "nodes": False, "grid": True, "headlight": False, "solo": False,
                      "exposure": 1.0, "ambient_level": 1, "wireframe": False, "two_sided": False,
                      "help": True, "world": True, "world_which": 0, "clean": False, "sun": 0,
-                     "animate": False, "saved": False, "cell_light": True}
+                     "animate": False, "saved": False, "cell_light": True, "room_lights": True}
         self.collapsed = {}             # panel key ("info", "light", "keys") -> folded to its header
         self.ambients = [(0.0, 0.0, 0.0), (0.035, 0.035, 0.045), (0.09, 0.09, 0.1), (0.22, 0.22, 0.24)]
         # camera
@@ -244,6 +244,9 @@ class Viewer:
         scale = ctx["scale"] if ctx else 1.0
         v = self.world.build_view(target, only=only, ignore_scale=1.0 / scale)
         v.context = ctx
+        v.own_count = len(v.lights)
+        if ctx and self.opts.get("room_lights", True):
+            v.lights = list(v.lights) + list(ctx.get("room_lights") or [])
         v.build_ms = (time.time() - t0) * 1000
         self.result_q.put(("view", v, keep_camera))
 
@@ -1039,6 +1042,7 @@ class Viewer:
         sun = self.SUN_STEPS[o["sun"] % len(self.SUN_STEPS)]
         rows.append(("Sun and sky: %s   (Y)" % (sun[0] if sun else "off"), key(g.KEY_Y)))
         rows.append((tick(o.get("cell_light", True), "The room's lighting template and imagespace   (I)"), key(g.KEY_I)))
+        rows.append((tick(o.get("room_lights", True), "The room's placed lights   (J)"), key(g.KEY_J)))
         rows.append((tick(o["animate"], "Flicker and pulse playing   (K)"), key(g.KEY_K)))
         rows.append((tick(o["saved"], "The saved file, not the edits   (O)"), key(g.KEY_O)))
         rows.append(("Save a picture   (F12)", key(g.KEY_F12)))
@@ -1109,7 +1113,8 @@ class Viewer:
         self.update_lights()
         if tell_editor and self.view is not None and i is not None:
             g = self.view.lights[i].group
-            _emit({"event": "picked", "path": g[0], "entry": g[1], "light": g[2]})
+            if g[0] in self.world.dataset.files:          # a placed light reference has no entry in the editor
+                _emit({"event": "picked", "path": g[0], "entry": g[1], "light": g[2]})
 
     def _on_key(self, win, key, sc, action, mods):
         if action not in (self.glfw.PRESS, self.glfw.REPEAT):
@@ -1196,6 +1201,9 @@ class Viewer:
             self._apply_sun()
         elif key == g.KEY_I:
             o["cell_light"] = not o.get("cell_light", True)
+        elif key == g.KEY_J:
+            o["room_lights"] = not o.get("room_lights", True)
+            self.refresh()
         elif key == g.KEY_K:
             o["animate"] = not o["animate"]
             self._anim_t0 = time.perf_counter()
@@ -1246,8 +1254,14 @@ class Viewer:
                 left.add(p, hud.ERR if v.nif is None else hud.WARN)
             scope = ("every loaded file's groups for this object (A)" if self.show_all
                      else "this entry only (A: every loaded file)")
+            own = getattr(v, "own_count", len(v.lights))
             left.add("Showing %s: %d group%s, %d light%s" % (scope, len(v.reports), "" if len(v.reports) == 1 else "s",
-                                                            len(v.lights), "" if len(v.lights) == 1 else "s"), hud.TEXT)
+                                                            own, "" if own == 1 else "s"), hud.TEXT)
+            if self.opts.get("world"):
+                room_n = len(v.lights) - own
+                left.add("   room lights (J): %s" % (("%d placed around it (light references and the loaded files' Light "
+                                                       "Placer lights on other objects)" % room_n) if self.opts.get("room_lights", True)
+                                                      else "off"), hud.DIM)
             ctx = getattr(v, "context", None)
             if self.opts["world"]:
                 if ctx is None:
@@ -1278,9 +1292,12 @@ class Viewer:
                 left.add("SOLO: only the selected light shines (S)", hud.WARN, bold=True)
             left.gap()
             shown = 0
+            own = getattr(v, "own_count", len(v.lights))
             for i, L in enumerate(v.lights):
+                if i >= own and i != self.selected:
+                    continue                              # the room's lights are counted above, listed only when selected
                 if shown >= 16:
-                    left.add("... %d more (Tab to step through)" % (len(v.lights) - shown), hud.DIM)
+                    left.add("... %d more (Tab to step through)" % (own - shown), hud.DIM)
                     break
                 c = np.abs(np.array(L.color, float))
                 sw = tuple(np.clip(c / max(c.max(), 1e-6) * 255, 0, 255)) if c.max() > 0 else (90, 90, 90)
@@ -1338,6 +1355,8 @@ class Viewer:
         panels.append((bottom, "bl"))
         for p, _a in panels:
             self._fold(p)
+        # the top-left panel never runs under the bottom one: it stops where that one starts
+        left.max_h = max(h - 30 - (12 + len(bottom.lines) * (bottom.size + 5) + 8 * (bottom.size + 5)), 80)
         # the panels under the menu are kept while only the menu changes (moving over its rows)
         key = repr((tuple(size), [(p.width, a, p.lines) for p, a in panels]))   # lines hold arrays: compared as text
         if getattr(self, "_hud_base_key", None) != key:
@@ -1704,7 +1723,7 @@ def main(argv=None):
         threading.Thread(target=_stdin_reader, args=(ipc_q, v._wake), daemon=True).start()
     for kv in args.opt:                 # options that shape the build (surroundings) go in first
         k, _, val = kv.partition("=")
-        if k in ("world", "world_which") and k in v.opts:
+        if k in ("world", "world_which", "room_lights") and k in v.opts:
             cur = v.opts[k]
             v.opts[k] = (val.lower() in ("1", "true", "on", "yes")) if isinstance(cur, bool) else type(cur)(val)
     if args.json:

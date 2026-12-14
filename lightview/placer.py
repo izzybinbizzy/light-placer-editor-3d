@@ -447,6 +447,40 @@ def place_group(scene: NifFile, group_id: tuple, lights_entry: dict, records, se
     return out, rep
 
 
+def placed_reference_light(lrec: dict, lkey, records, mat: np.ndarray, radius: float, fade: float, fov_offset: float,
+                           depth_bias: float, attach: str, ref_key: int) -> PlacedLight:
+    """A LIGH placed as a reference in the cell (no Light Placer involved): its record's color, radius (or the reference's
+    own XRDS), fade (plus the reference's XLIG fade offset), shadow from its shadow flags and Community Shaders' inverse
+    square when the record has that flag. `mat` places it in the view's space; `radius` is already in that space."""
+    L = lrec["light"]
+    flags = L["flags"]
+    color = tuple(x / 255.0 for x in L["color"])
+    if flags & esp.LF_NEGATIVE:
+        color = tuple(-x for x in color)
+    isl = bool(flags & esp.LF_INVERSE_SQUARE)
+    shadow = bool(flags & (esp.LF_OMNI_SHADOW | esp.LF_HEMI_SHADOW | esp.LF_SPOT_SHADOW))
+    size = L["fov"]
+    size = 1.414 if size >= 50.0 else min(max(size, 0.01), 50.0)
+    cutoff = min(max(L["falloff"], 0.01), 1.0)
+    shader_fade, eff_radius, sizebias, fadezone = fade, radius, 0.0, 0.0
+    if isl:
+        shader_fade = fade * 4.0
+        eff_radius = isl_radius(shader_fade, shadow, cutoff, size)
+        fadezone = 1.0 / (eff_radius * min(max(FADE_ZONE_BASE / eff_radius, 0.0), 1.0))
+        sizebias = SCALED_UNITS_SQ * size * size * 0.5
+    fov = 180.0 if flags & esp.LF_HEMI_SHADOW else (L["fov"] + fov_offset if flags & esp.LF_SPOT_SHADOW else 360.0)
+    rot = mat[:3, :3] / max(np.linalg.norm(mat[:3, 0]), 1e-9)
+    return PlacedLight(("placed reference", ref_key, 0), 0, attach, mat[:3, 3].copy(), rot,
+                       color=color, fade=shader_fade, radius=eff_radius, isl=isl, size=size, cutoff=cutoff,
+                       sizebias=sizebias, fadezone=fadezone, shadow=shadow,
+                       portal_strict=bool(flags & esp.LF_PORTAL_STRICT), shadow_bias=depth_bias or 1.0,
+                       light_edid=lrec.get("edid") or "", light_desc=records.describe(lkey), lp_flags=[],
+                       ligh_flags=[n for b, n in esp.LIGHT_FLAG_NAMES if flags & b], fov_deg=fov, json_fade=fade,
+                       lp_radius=radius, color_from="LIGH (placed)",
+                       flicker=(int(flags), float(L.get("flicker_period", 0) or 0), float(L.get("flicker_intensity", 0) or 0),
+                                float(L.get("flicker_movement", 0) or 0)))
+
+
 def _offset_attach(root: NifObject, obj: NifObject) -> NifObject:
     """The node a node entry's offset is measured in once it has one (GetOrCreateNode's attach)."""
     if not obj.is_bsgeometry:

@@ -40,6 +40,12 @@ Laminin's Light Placer Editor (`LightEditor original.py`, as he sent it 2026-12-
 
 ## The viewer (lightview\)
 
+With the surroundings on, the room's own lights shine too (**J** switches them off and on): every light
+reference placed around the object (its record's color and flags, its own radius offset and XLIG fade
+offset; one that starts off stays off) and the loaded files' Light Placer lights on the other objects
+there, each kept to its whiteList / blackList. They are counted in the top panel and listed when one is
+selected (Tab); the editor's light list stays the entry's own.
+
 The three panels (the object, the selected light, the keys and view) are see-through, and a click on a
 panel's top line ([-] / [+]) folds it to that line or opens it again; the keys panel keeps its status
 line when folded.
